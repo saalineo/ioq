@@ -1,0 +1,111 @@
+#ifndef IOQ_URING_SHIM_H
+#define IOQ_URING_SHIM_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define IOQ_SHIM_VERSION 1
+
+struct ioq_layout_info {
+    /* struct io_uring_sqe */
+    size_t sqe_size;
+    size_t sqe_align;
+    size_t sqe_off_opcode;
+    size_t sqe_off_flags;
+    size_t sqe_off_ioprio;
+    size_t sqe_off_fd;
+    size_t sqe_off_off;
+    size_t sqe_off_addr;
+    size_t sqe_off_len;
+    size_t sqe_off_rw_flags;
+    size_t sqe_off_user_data;
+    size_t sqe_off_buf_index;
+    size_t sqe_off_personality;
+    size_t sqe_off_splice_fd_in;
+    size_t sqe_off_addr3;
+    size_t sqe_off_pad2;
+
+    /* struct io_uring_cqe */
+    size_t cqe_size;
+    size_t cqe_align;
+    size_t cqe_off_user_data;
+    size_t cqe_off_res;
+    size_t cqe_off_flags;
+
+    /* struct io_sqring_offsets */
+    size_t sqring_off_size;
+    size_t sqring_off_align;
+    size_t sqring_off_head;
+    size_t sqring_off_tail;
+    size_t sqring_off_ring_mask;
+    size_t sqring_off_ring_entries;
+    size_t sqring_off_flags;
+    size_t sqring_off_dropped;
+    size_t sqring_off_array;
+    size_t sqring_off_resv1;
+    size_t sqring_off_user_addr;
+
+    /* struct io_cqring_offsets */
+    size_t cqring_off_size;
+    size_t cqring_off_align;
+    size_t cqring_off_head;
+    size_t cqring_off_tail;
+    size_t cqring_off_ring_mask;
+    size_t cqring_off_ring_entries;
+    size_t cqring_off_overflow;
+    size_t cqring_off_cqes;
+    size_t cqring_off_flags;
+    size_t cqring_off_resv1;
+    size_t cqring_off_user_addr;
+
+    /* struct io_uring_params */
+    size_t params_size;
+    size_t params_align;
+    size_t params_off_sq_entries;
+    size_t params_off_cq_entries;
+    size_t params_off_flags;
+    size_t params_off_sq_thread_cpu;
+    size_t params_off_sq_thread_idle;
+    size_t params_off_features;
+    size_t params_off_wq_fd;
+    size_t params_off_resv;
+    size_t params_off_sq_off;
+    size_t params_off_cq_off;
+
+    /* struct iovec */
+    size_t iovec_size;
+    size_t iovec_align;
+    size_t iovec_off_base;
+    size_t iovec_off_len;
+};
+
+int ioq_shim_version(void);
+
+/* Opaque struct io_uring lifecycle owned by C */
+void *ioq_ring_alloc(void);
+void ioq_ring_free(void *ring);
+int ioq_ring_init(void *ring, unsigned entries, unsigned flags, unsigned cq_entries);
+
+/* C ABI layout introspection for startup verification in Mojo */
+int ioq_layout_check(struct ioq_layout_info *out);
+
+void *ioq_alloc_aligned(size_t alignment, size_t size);
+void ioq_free_aligned(void *ptr);
+
+int ioq_open_rdonly(const char *path);
+int ioq_open_rw_create_trunc(const char *path, int mode);
+ssize_t ioq_write_fd(int fd, const void *buf, size_t len);
+int ioq_close_fd(int fd);
+int ioq_unlink_path(const char *path);
+const char *ioq_strerror_neg(int neg_errno);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* IOQ_URING_SHIM_H */
