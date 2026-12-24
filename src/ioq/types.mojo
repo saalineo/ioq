@@ -1,3 +1,6 @@
+from src.ioq.errors import IoqError
+
+
 struct OpToken(Copyable, Equatable, ImplicitlyCopyable, Movable):
     """Opaque token correlating a submitted I/O operation with its completion Event."""
 
@@ -84,6 +87,9 @@ struct Event(Copyable, Movable):
 
     def is_err(self) -> Bool:
         return self.res < 0
+
+    def error(self, zero_is_eof: Bool = False) -> IoqError:
+        return IoqError.from_cqe_res(self.res, zero_is_eof)
 
     def bytes_transferred(self) -> Int:
         return Int(self.res) if self.res >= 0 else 0

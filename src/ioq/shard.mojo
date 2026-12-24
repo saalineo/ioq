@@ -1,4 +1,5 @@
 from src.ioq.types import Lease, RecvChunk
+from src.ioq.token import next_generation
 
 
 struct Shard(Movable):
@@ -85,7 +86,7 @@ struct Shard(Movable):
             and self._generations[slot] == gen
         ):
             self._lease_active[slot] = False
-            self._generations[slot] += 1
+            self._generations[slot] = next_generation(self._generations[slot])
             self._free_leases.append(idx)
 
     def make_recv_chunk(
