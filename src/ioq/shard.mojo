@@ -1,24 +1,147 @@
-from src.ioq.types import Lease, RecvChunk
-from src.ioq.token import next_generation
+from src.ioq.lease_pool import LeasePool
+from src.ioq.sim_backend import SimBackend
+from src.ioq.timer import TimerCallback, TimerEntry, TimerQueue
+from src.ioq.types import Backend, Event, Lease, OpToken, RecvChunk
 
 
-struct Shard(Movable):
-    """Minimal Shard ownership skeleton backing buffer leases and recv chunks.
+comptime TaskCallback = def(UInt64) thin -> None
+comptime OpHandler = def(Event) thin -> None
 
-    Owns the underlying byte slab and ties borrowed `Span` lifetimes to both
-    `self` and the linear `Lease` / `RecvChunk` token via `origin_of(...)`.
-    """
 
-    var _storage: List[UInt8]
-    var _num_buffers: Int
-    var _buffer_size: Int
-    var _free_leases: List[UInt16]
-    var _generations: List[UInt32]
-    var _lease_active: List[Bool]
-    var _chunk_active: List[Bool]
+def _noop_task_cb(task_id: UInt64):
+    pass
+
+
+def _noop_op_handler(event: Event):
+    pass
+
+
+struct ReadyTask(Copyable, Movable):
+    """Task entry queued in `Shard`'s ready queue."""
+
+    var task_id: UInt64
+    var token: OpToken
+    var has_callback: Bool
+    var callback: TaskCallback
 
     def __init__(
         out self,
+        task_id: UInt64,
+        token: OpToken = OpToken(0),
+    ):
+        self.task_id = task_id
+        self.token = token
+        self.has_callback = False
+        self.callback = _noop_task_cb
+
+    def __init__(
+        out self,
+        task_id: UInt64,
+        callback: TaskCallback,
+        token: OpToken = OpToken(0),
+    ):
+        self.task_id = task_id
+        self.token = token
+        self.has_callback = True
+        self.callback = callback
+
+    def run(self):
+        if self.has_callback:
+            self.callback(self.task_id)
+
+
+struct OpRegistration(Copyable, Movable):
+    """Completion handler / task wakeup registered for an in-flight `OpToken`."""
+
+    var token: OpToken
+    var task_id: UInt64
+    var has_handler: Bool
+    var handler: OpHandler
+
+    def __init__(out self, token: OpToken, task_id: UInt64):
+        self.token = token
+        self.task_id = task_id
+        self.has_handler = False
+        self.handler = _noop_op_handler
+
+    def __init__(out self, token: OpToken, handler: OpHandler):
+        self.token = token
+        self.task_id = 0
+        self.has_handler = True
+        self.handler = handler
+
+    def __init__(
+        out self,
+        token: OpToken,
+        task_id: UInt64,
+        handler: OpHandler,
+    ):
+        self.token = token
+        self.task_id = task_id
+        self.has_handler = True
+        self.handler = handler
+
+
+struct TickStats(Copyable, Equatable, Movable):
+    """Summary of work performed in a single 4-step `Shard.tick()`."""
+
+    var tasks_run: Int
+    var tasks_remaining: Int
+    var wait_timeout_ns: UInt64
+    var events_polled: Int
+    var completions_dispatched: Int
+    var timers_fired: Int
+
+    def __init__(
+        out self,
+        tasks_run: Int = 0,
+        tasks_remaining: Int = 0,
+        wait_timeout_ns: UInt64 = 0,
+        events_polled: Int = 0,
+        completions_dispatched: Int = 0,
+        timers_fired: Int = 0,
+    ):
+        self.tasks_run = tasks_run
+        self.tasks_remaining = tasks_remaining
+        self.wait_timeout_ns = wait_timeout_ns
+        self.events_polled = events_polled
+        self.completions_dispatched = completions_dispatched
+        self.timers_fired = timers_fired
+
+    def __eq__(self, other: Self) -> Bool:
+        return (
+            self.tasks_run == other.tasks_run
+            and self.tasks_remaining == other.tasks_remaining
+            and self.wait_timeout_ns == other.wait_timeout_ns
+            and self.events_polled == other.events_polled
+            and self.completions_dispatched == other.completions_dispatched
+            and self.timers_fired == other.timers_fired
+        )
+
+
+struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
+    """Single-threaded event-loop shard owning a `Backend`, buffer pools,
+    `TimerQueue`, and ready task queue.
+    """
+
+    comptime TASK_BUDGET: Int = 64
+    comptime COMPLETION_BUDGET: Int = 64
+
+    var backend: Self.B
+    var _leases: LeasePool
+    var _local_chunk_active: List[Bool]
+    var _timers: TimerQueue
+    var _ready_tasks: List[ReadyTask]
+    var _ready_head: Int
+    var _executed_tasks: List[UInt64]
+    var _events: List[Event]
+    var _event_head: Int
+    var _op_regs: List[OpRegistration]
+    var _timer_wake_tasks: List[Tuple[UInt64, UInt64]]
+
+    def __init__(
+        out self,
+        var backend: Self.B,
         num_buffers: Int = 16,
         buffer_size: Int = 4096,
     ) raises:
@@ -27,67 +150,71 @@ struct Shard(Movable):
         if buffer_size <= 0:
             raise Error("buffer_size must be positive")
 
-        self._num_buffers = num_buffers
-        self._buffer_size = buffer_size
-        self._storage = List[UInt8](length=num_buffers * buffer_size, fill=0)
-        self._free_leases = List[UInt16](capacity=num_buffers)
-        self._generations = List[UInt32](length=num_buffers, fill=1)
-        self._lease_active = List[Bool](length=num_buffers, fill=False)
-        self._chunk_active = List[Bool](length=num_buffers, fill=False)
+        self.backend = backend^
+        self._leases = LeasePool(num_buffers, buffer_size)
+        self._local_chunk_active = List[Bool](length=num_buffers, fill=False)
+        self._timers = TimerQueue()
+        self._ready_tasks = List[ReadyTask](capacity=64)
+        self._ready_head = 0
+        self._executed_tasks = List[UInt64](capacity=64)
+        self._events = List[Event](capacity=64)
+        self._event_head = 0
+        self._op_regs = List[OpRegistration](capacity=64)
+        self._timer_wake_tasks = List[Tuple[UInt64, UInt64]](capacity=16)
 
-        # Push in reverse order so index 0 is acquired first.
-        for i in range(num_buffers - 1, -1, -1):
-            self._free_leases.append(UInt16(i))
+    def __init__(
+        out self: Shard[SimBackend],
+        num_buffers: Int = 16,
+        buffer_size: Int = 4096,
+        op_capacity: Int = 64,
+        seed: UInt64 = 0x1234_5678_9ABC_DEF0,
+    ) raises:
+        if num_buffers <= 0 or num_buffers > 65536:
+            raise Error("num_buffers must be in 1..65536")
+        if buffer_size <= 0:
+            raise Error("buffer_size must be positive")
+
+        self.backend = SimBackend(
+            capacity=op_capacity,
+            num_leases=num_buffers,
+            lease_size=buffer_size,
+            num_recv_chunks=num_buffers,
+            recv_chunk_size=buffer_size,
+            seed=seed,
+        )
+        self._leases = LeasePool(num_buffers, buffer_size)
+        self._local_chunk_active = List[Bool](length=num_buffers, fill=False)
+        self._timers = TimerQueue()
+        self._ready_tasks = List[ReadyTask](capacity=64)
+        self._ready_head = 0
+        self._executed_tasks = List[UInt64](capacity=64)
+        self._events = List[Event](capacity=64)
+        self._event_head = 0
+        self._op_regs = List[OpRegistration](capacity=64)
+        self._timer_wake_tasks = List[Tuple[UInt64, UInt64]](capacity=16)
+
+    # --- Lease & RecvChunk ownership ---
 
     def available_leases(self) -> Int:
-        return len(self._free_leases)
+        return self._leases.available()
 
     def acquire_lease(mut self) raises -> Lease:
-        if len(self._free_leases) == 0:
-            raise Error("no free buffer leases available")
-        var idx = self._free_leases.pop()
-        var slot = Int(idx)
-        self._lease_active[slot] = True
-        return Lease(idx, self._buffer_size, self._generations[slot])
+        return self._leases.acquire_or_raise()
 
     def lease_bytes(
         mut self,
         mut lease: Lease,
     ) -> Span[UInt8, origin_of(self, lease)]:
-        var slot = Int(lease.index)
-        if slot < 0 or slot >= self._num_buffers or lease.capacity <= 0:
-            return Span[UInt8, origin_of(self, lease)](
-                unsafe_ptr=self._storage.unsafe_ptr().unsafe_origin_cast[
-                    origin_of(self, lease)
-                ](),
-                length=0,
-            )
-        var length = (
-            lease.capacity
-            if lease.capacity <= self._buffer_size
-            else self._buffer_size
-        )
-        var base_offset = slot * self._buffer_size
+        var inner = self._leases.lease_bytes(lease)
         return Span[UInt8, origin_of(self, lease)](
-            unsafe_ptr=self._storage.unsafe_ptr()
-            .unsafe_offset(base_offset)
-            .unsafe_origin_cast[origin_of(self, lease)](),
-            length=length,
+            unsafe_ptr=inner.unsafe_ptr().unsafe_origin_cast[
+                origin_of(self, lease)
+            ](),
+            length=len(inner),
         )
 
     def return_lease(mut self, var lease: Lease):
-        var slot = Int(lease.index)
-        var gen = lease.generation
-        var idx = lease^.into_index()
-        if (
-            slot >= 0
-            and slot < self._num_buffers
-            and self._lease_active[slot]
-            and self._generations[slot] == gen
-        ):
-            self._lease_active[slot] = False
-            self._generations[slot] = next_generation(self._generations[slot])
-            self._free_leases.append(idx)
+        self._leases.release(lease^)
 
     def make_recv_chunk(
         mut self,
@@ -96,12 +223,17 @@ struct Shard(Movable):
         offset: Int = 0,
     ) raises -> RecvChunk:
         var slot = Int(index)
-        if slot < 0 or slot >= self._num_buffers:
+        var num_buffers = self._leases.capacity()
+        var buffer_size = self._leases.lease_size()
+        if slot < 0 or slot >= num_buffers:
             raise Error("recv chunk index out of range")
-        if offset < 0 or length < 0 or offset + length > self._buffer_size:
+        if offset < 0 or length < 0 or offset + length > buffer_size:
             raise Error("recv chunk slice out of buffer bounds")
-        self._chunk_active[slot] = True
-        return RecvChunk(index, length, offset, self._generations[slot])
+        self._local_chunk_active[slot] = True
+        return RecvChunk(index, length, offset, self._leases.generation(slot))
+
+    def take_chunk(mut self, event: Event) raises -> RecvChunk:
+        return self.backend.take_chunk(event)
 
     def chunk_bytes(
         self,
@@ -109,34 +241,323 @@ struct Shard(Movable):
     ) -> Span[UInt8, origin_of(self, chunk)]:
         var slot = Int(chunk.index)
         if (
-            slot < 0
-            or slot >= self._num_buffers
-            or chunk.offset < 0
-            or chunk.length <= 0
-            or chunk.offset >= self._buffer_size
+            slot >= 0
+            and slot < len(self._local_chunk_active)
+            and self._local_chunk_active[slot]
         ):
+            var num_bufs = self._leases.capacity()
+            var buf_size = self._leases.lease_size()
+            if (
+                slot >= num_bufs
+                or chunk.offset < 0
+                or chunk.length <= 0
+                or chunk.offset >= buf_size
+            ):
+                return Span[UInt8, origin_of(self, chunk)](
+                    unsafe_ptr=self._leases._storage.unsafe_ptr()
+                    .unsafe_mut_cast[False]()
+                    .unsafe_origin_cast[origin_of(self, chunk)](),
+                    length=0,
+                )
+            var avail = buf_size - chunk.offset
+            var length = chunk.length if chunk.length <= avail else avail
+            var base_offset = slot * buf_size + chunk.offset
             return Span[UInt8, origin_of(self, chunk)](
-                unsafe_ptr=self._storage.unsafe_ptr()
+                unsafe_ptr=self._leases._storage.unsafe_ptr()
+                .unsafe_offset(base_offset)
                 .unsafe_mut_cast[False]()
                 .unsafe_origin_cast[origin_of(self, chunk)](),
-                length=0,
+                length=length,
             )
-        var avail = self._buffer_size - chunk.offset
-        var length = chunk.length if chunk.length <= avail else avail
-        var base_offset = slot * self._buffer_size + chunk.offset
+
+        var inner = self.backend.chunk_bytes_raw(chunk)
         return Span[UInt8, origin_of(self, chunk)](
-            unsafe_ptr=self._storage.unsafe_ptr()
-            .unsafe_offset(base_offset)
-            .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[origin_of(self, chunk)](),
-            length=length,
+            unsafe_ptr=inner.unsafe_ptr().unsafe_origin_cast[
+                origin_of(self, chunk)
+            ](),
+            length=len(inner),
         )
 
     def return_chunk(mut self, var chunk: RecvChunk):
         var slot = Int(chunk.index)
-        _ = chunk^.into_index()
-        if slot >= 0 and slot < self._num_buffers:
-            self._chunk_active[slot] = False
+        if (
+            slot >= 0
+            and slot < len(self._local_chunk_active)
+            and self._local_chunk_active[slot]
+        ):
+            _ = chunk^.into_index()
+            self._local_chunk_active[slot] = False
+            return
+        self.backend.return_chunk(chunk^)
+
+    # --- Ready Task Queue ---
+
+    def ready_task_count(self) -> Int:
+        return len(self._ready_tasks) - self._ready_head
+
+    def enqueue_task(
+        mut self,
+        task_id: UInt64,
+        token: OpToken = OpToken(0),
+    ):
+        self._ready_tasks.append(ReadyTask(task_id, token))
+
+    def enqueue_task(
+        mut self,
+        task_id: UInt64,
+        callback: TaskCallback,
+        token: OpToken = OpToken(0),
+    ):
+        self._ready_tasks.append(ReadyTask(task_id, callback, token))
+
+    def _pop_ready_task(mut self) -> Optional[ReadyTask]:
+        if self._ready_head >= len(self._ready_tasks):
+            return None
+        var task = self._ready_tasks[self._ready_head].copy()
+        self._ready_head += 1
+        if self._ready_head == len(self._ready_tasks):
+            self._ready_tasks.clear()
+            self._ready_head = 0
+        elif self._ready_head >= 64 and self._ready_head * 2 >= len(
+            self._ready_tasks
+        ):
+            var rem = len(self._ready_tasks) - self._ready_head
+            var compacted = List[ReadyTask](capacity=rem)
+            for i in range(self._ready_head, len(self._ready_tasks)):
+                compacted.append(self._ready_tasks[i].copy())
+            self._ready_tasks = compacted^
+            self._ready_head = 0
+        return task^
+
+    def drain_executed_tasks(mut self) -> List[UInt64]:
+        var out = self._executed_tasks^
+        self._executed_tasks = List[UInt64](capacity=64)
+        return out^
+
+    # --- Op Handler / Task Registration ---
+
+    def register_op_task(mut self, token: OpToken, task_id: UInt64):
+        self._op_regs.append(OpRegistration(token, task_id))
+
+    def register_op_handler(mut self, token: OpToken, handler: OpHandler):
+        self._op_regs.append(OpRegistration(token, handler))
+
+    def register_op_handler(
+        mut self,
+        token: OpToken,
+        task_id: UInt64,
+        handler: OpHandler,
+    ):
+        self._op_regs.append(OpRegistration(token, task_id, handler))
+
+    def submit_send(
+        mut self,
+        fd: Int32,
+        var lease: Lease,
+        length: UInt32,
+        task_id: UInt64 = 0,
+    ) raises -> OpToken:
+        var tok = self.backend.send(fd, lease^, length)
+        if task_id != 0:
+            self.register_op_task(tok, task_id)
+        return tok
+
+    def submit_read(
+        mut self,
+        fd: Int32,
+        var lease: Lease,
+        length: UInt32,
+        offset: UInt64,
+        task_id: UInt64 = 0,
+    ) raises -> OpToken:
+        var tok = self.backend.read(fd, lease^, length, offset)
+        if task_id != 0:
+            self.register_op_task(tok, task_id)
+        return tok
+
+    # --- Timers ---
+
+    def now_ns(self) -> UInt64:
+        return self.backend.now_ns()
+
+    def timer_count(self) -> Int:
+        return self._timers.len()
+
+    def next_timer_deadline_ns(self) -> Optional[UInt64]:
+        return self._timers.next_deadline_ns()
+
+    def schedule_timer(
+        mut self,
+        deadline_ns: UInt64,
+        token: OpToken = OpToken(0),
+    ) -> UInt64:
+        return self._timers.schedule(deadline_ns, token)
+
+    def schedule_timer(
+        mut self,
+        deadline_ns: UInt64,
+        token: OpToken,
+        callback: TimerCallback,
+    ) -> UInt64:
+        return self._timers.schedule(deadline_ns, token, callback)
+
+    def schedule_timer_after(
+        mut self,
+        delay_ns: UInt64,
+        token: OpToken = OpToken(0),
+    ) -> UInt64:
+        return self._timers.schedule_after(self.now_ns(), delay_ns, token)
+
+    def schedule_timer_after(
+        mut self,
+        delay_ns: UInt64,
+        token: OpToken,
+        callback: TimerCallback,
+    ) -> UInt64:
+        return self._timers.schedule_after(
+            self.now_ns(), delay_ns, token, callback
+        )
+
+    def schedule_timer_task(
+        mut self,
+        deadline_ns: UInt64,
+        task_id: UInt64,
+    ) -> UInt64:
+        var tid = self._timers.schedule(deadline_ns, OpToken(task_id))
+        self._timer_wake_tasks.append((tid, task_id))
+        return tid
+
+    def cancel_timer(mut self, timer_id: UInt64) -> Bool:
+        var removed = self._timers.cancel(timer_id)
+        if removed:
+            for i in range(len(self._timer_wake_tasks)):
+                if self._timer_wake_tasks[i][0] == timer_id:
+                    var last = len(self._timer_wake_tasks) - 1
+                    if i != last:
+                        self._timer_wake_tasks[i] = self._timer_wake_tasks[last]
+                    _ = self._timer_wake_tasks.pop()
+                    break
+        return removed
+
+    def _compute_wait_timeout_ns(self, tasks_remaining: Int) -> UInt64:
+        if tasks_remaining > 0:
+            return UInt64(0)
+        var next_dl = self._timers.next_deadline_ns()
+        if not next_dl:
+            return UInt64.MAX
+        var dl = next_dl.unsafe_value()
+        var now = self.now_ns()
+        return (dl - now) if dl > now else UInt64(0)
+
+    def _dispatch_event(mut self, event: Event):
+        var i = 0
+        while i < len(self._op_regs):
+            if self._op_regs[i].token == event.token:
+                var reg = self._op_regs[i].copy()
+                if reg.has_handler:
+                    reg.handler(event)
+                if reg.task_id != 0:
+                    self.enqueue_task(reg.task_id, event.token)
+                if event.final:
+                    var last = len(self._op_regs) - 1
+                    if i != last:
+                        self._op_regs[i] = self._op_regs[last].copy()
+                    _ = self._op_regs.pop()
+                    continue
+            i += 1
+
+    def _take_timer_wake_task(mut self, timer_id: UInt64) -> Optional[UInt64]:
+        for i in range(len(self._timer_wake_tasks)):
+            if self._timer_wake_tasks[i][0] == timer_id:
+                var task_id = self._timer_wake_tasks[i][1]
+                var last = len(self._timer_wake_tasks) - 1
+                if i != last:
+                    self._timer_wake_tasks[i] = self._timer_wake_tasks[last]
+                _ = self._timer_wake_tasks.pop()
+                return task_id
+        return None
+
+    def pending_events(self) -> Int:
+        return len(self._events) - self._event_head
+
+    # --- 4-Step Event Loop Tick ---
+
+    def tick(
+        mut self,
+        task_budget: Int = Self.TASK_BUDGET,
+        completion_budget: Int = Self.COMPLETION_BUDGET,
+    ) raises -> TickStats:
+        """Execute one 4-step event-loop tick:
+        1. Drain ready tasks up to `task_budget` (default 64).
+        2. Compute `timeout_ns` from `TimerQueue.next_deadline_ns()` (or `0` if
+           tasks remain ready after budget) and call `backend.wait(events, timeout_ns)`.
+        3. Dispatch up to `completion_budget` (default 64) completions from `events`
+           to task/op handlers.
+        4. Pop and fire all timers with `deadline_ns <= now_ns`.
+        """
+        # Step 1: Drain ready tasks up to task_budget
+        var tasks_run = 0
+        while tasks_run < task_budget:
+            var opt = self._pop_ready_task()
+            if not opt:
+                break
+            var task = opt.take()
+            task.run()
+            self._executed_tasks.append(task.task_id)
+            tasks_run += 1
+
+        var tasks_remaining = self.ready_task_count()
+
+        # Step 2: Compute timeout_ns and wait on backend
+        var timeout_ns = self._compute_wait_timeout_ns(tasks_remaining)
+        var polled = self.backend.wait(
+            self._events,
+            timeout_ns,
+            completion_budget,
+        )
+
+        # Step 3: Dispatch up to completion_budget completions
+        var dispatched = 0
+        while (
+            dispatched < completion_budget
+            and self._event_head < len(self._events)
+        ):
+            var ev = self._events[self._event_head].copy()
+            self._event_head += 1
+            self._dispatch_event(ev)
+            dispatched += 1
+
+        if self._event_head == len(self._events):
+            self._events.clear()
+            self._event_head = 0
+        elif self._event_head >= 64 and self._event_head * 2 >= len(
+            self._events
+        ):
+            var rem = len(self._events) - self._event_head
+            var compacted = List[Event](capacity=rem)
+            for i in range(self._event_head, len(self._events)):
+                compacted.append(self._events[i].copy())
+            self._events = compacted^
+            self._event_head = 0
+
+        # Step 4: Pop and fire all expired timers
+        var now = self.now_ns()
+        var expired = List[TimerEntry]()
+        var fired = self._timers.pop_expired(now, expired)
+        for i in range(len(expired)):
+            expired[i].fire()
+            var wake_task = self._take_timer_wake_task(expired[i].timer_id)
+            if wake_task:
+                self.enqueue_task(wake_task.unsafe_value(), expired[i].token)
+
+        return TickStats(
+            tasks_run=tasks_run,
+            tasks_remaining=tasks_remaining,
+            wait_timeout_ns=timeout_ns,
+            events_polled=polled,
+            completions_dispatched=dispatched,
+            timers_fired=fired,
+        )
 
     def close(deinit self):
         pass

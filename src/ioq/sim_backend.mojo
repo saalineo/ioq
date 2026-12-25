@@ -291,6 +291,16 @@ struct SimBackend(Backend, Movable):
             length=length,
         )
 
+    def chunk_bytes_raw(
+        self,
+        chunk: RecvChunk,
+    ) -> Span[UInt8, ImmutAnyOrigin]:
+        var s = self.chunk_bytes(chunk)
+        return Span[UInt8, ImmutAnyOrigin](
+            unsafe_ptr=s.unsafe_ptr().unsafe_origin_cast[ImmutAnyOrigin](),
+            length=len(s),
+        )
+
     def _ensure_capacity(self, op_name: StaticString):
         if not self._ops.has_capacity():
             abort("SimBackend OpTable capacity exhausted in " + String(op_name))
@@ -1011,6 +1021,52 @@ struct SimBackend(Backend, Movable):
 
     def advance_clock(mut self, ticks: UInt64 = 1):
         self._clock += ticks
+
+    def now_ns(self) -> UInt64:
+        return self._clock
+
+    def reclaim_untaken(mut self) -> Int:
+        return self._recv.reclaim_untaken()
+
+    def wait(
+        mut self,
+        mut events: List[Event],
+        timeout_ns: UInt64,
+        max_events: Int = 64,
+    ) -> Int:
+        """Reclaim untaken pending recv chunks, flush submissions, and wait up to `timeout_ns`."""
+        _ = self._recv.reclaim_untaken()
+        _ = self.submit()
+        if max_events <= 0:
+            return 0
+
+        if timeout_ns > UInt64(0):
+            var target_clock = (
+                UInt64.MAX
+                if timeout_ns > UInt64.MAX - self._clock
+                else self._clock + timeout_ns
+            )
+            if len(self._cq_heap) > 0:
+                if self._cq_heap[0].deliver_at > self._clock:
+                    if self._cq_heap[0].deliver_at <= target_clock:
+                        self._clock = self._cq_heap[0].deliver_at
+                    else:
+                        self._clock = target_clock
+                        return 0
+            elif timeout_ns < UInt64.MAX:
+                self._clock = target_clock
+                return 0
+
+        var delivered = 0
+        while (
+            delivered < max_events
+            and len(self._cq_heap) > 0
+            and self._cq_heap[0].deliver_at <= self._clock
+        ):
+            var cqe = self._heap_pop()
+            if self._deliver_one(cqe, events):
+                delivered += 1
+        return delivered
 
     def wait(
         mut self,

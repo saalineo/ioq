@@ -74,6 +74,23 @@ struct LeasePool(Movable):
             self._generations[slot],
         )
 
+    def acquire_or_raise(mut self) raises -> Lease:
+        """Acquire a free slot as a linear `Lease`, or raise if exhausted."""
+        if len(self._free_list) == 0:
+            raise Error("no free buffer leases available")
+
+        var idx = self._free_list.pop()
+        var slot = Int(idx)
+        if self._in_use[slot]:
+            abort("LeasePool free list corrupted: slot already marked in_use")
+
+        self._in_use[slot] = True
+        return Lease(
+            UInt16(idx),
+            self._lease_size,
+            self._generations[slot],
+        )
+
     def lease_bytes(
         mut self,
         mut lease: Lease,

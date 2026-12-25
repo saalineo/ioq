@@ -182,7 +182,7 @@ def test_generation_wraparound_and_bit_boundary_isolation() raises:
 
     # Verify Shard enforces next_generation wraparound at 0x00FF_FFFF -> 0
     var shard = Shard(num_buffers=1, buffer_size=64)
-    shard._generations[0] = UInt32(0x00FF_FFFF)
+    shard._leases._generations[0] = UInt32(0x00FF_FFFF)
     var lease = shard.acquire_lease()
     var g1 = lease.generation
     shard.return_lease(lease^)

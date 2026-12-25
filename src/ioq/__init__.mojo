@@ -27,4 +27,12 @@ from src.ioq.op_table import (
 from src.ioq.lease_pool import LeasePool
 from src.ioq.recv_pool import RecvBufState, RecvBufEntry, RecvRingTracker
 from src.ioq.sim_backend import SimBackend, SimRng, SimCqe
-from src.ioq.shard import Shard
+from src.ioq.timer import TimerCallback, TimerEntry, TimerQueue
+from src.ioq.shard import (
+    OpHandler,
+    OpRegistration,
+    ReadyTask,
+    Shard,
+    TaskCallback,
+    TickStats,
+)

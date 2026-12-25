@@ -201,3 +201,46 @@ trait Backend:
     def submit(mut self) raises -> Int: ...
 
     def poll(mut self, mut events: List[Event], max_events: Int) raises -> Int: ...
+
+    def wait(
+        mut self,
+        mut events: List[Event],
+        timeout_ns: UInt64,
+        max_events: Int = 64,
+    ) raises -> Int:
+        """Flush submissions and wait up to `timeout_ns` for up to `max_events`."""
+        _ = self.submit()
+        return self.poll(events, max_events)
+
+    def now_ns(self) -> UInt64:
+        """Return the backend's current clock in nanoseconds."""
+        return UInt64(0)
+
+    def reclaim_untaken(mut self) -> Int:
+        """Reclaim any untaken receive chunks from earlier waits."""
+        return 0
+
+    def take_chunk(mut self, event: Event) raises -> RecvChunk:
+        """Claim a `RecvChunk` from a completion `Event`."""
+        if not Bool(event.buf_id):
+            raise Error("Backend.take_chunk: event has no buf_id")
+        return RecvChunk(
+            event.buf_id.unsafe_value(),
+            event.bytes_transferred(),
+            0,
+            event.chunk_generation,
+        )
+
+    def return_chunk(mut self, var chunk: RecvChunk):
+        """Return a consumed `RecvChunk` to the backend."""
+        _ = chunk^.into_index()
+
+    def chunk_bytes_raw(
+        self,
+        chunk: RecvChunk,
+    ) -> Span[UInt8, ImmutAnyOrigin]:
+        """Borrow an unguarded byte `Span` for a `RecvChunk` (wrapped by `Shard.chunk_bytes`)."""
+        return Span[UInt8, ImmutAnyOrigin](
+            unsafe_ptr=Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=0),
+            length=0,
+        )
