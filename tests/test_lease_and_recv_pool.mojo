@@ -1,9 +1,12 @@
 from std.testing import assert_equal, assert_false, assert_true
 from src.ioq import (
     Event,
+    F_BUFFER,
+    F_MORE,
     Lease,
     LeasePool,
     OpKind,
+    OpTable,
     OpToken,
     RecvBufEntry,
     RecvBufState,
@@ -280,6 +283,92 @@ def test_recv_ring_tracker_reclaim_untaken() raises:
     assert_equal(len(final_returns), 2)
 
 
+def _run_op_table_integration() -> (
+    Tuple[
+        Bool,
+        Int,
+        UInt16,
+        UInt32,
+        Int,
+        Int,
+        UInt16,
+        Int,
+        UInt32,
+        Int,
+        UInt16,
+    ]
+):
+    var pool = LeasePool(num_leases=2, lease_size=32)
+    var table = OpTable(4)
+    var tracker = RecvRingTracker(num_chunks=4)
+
+    # 1. LeasePool -> OpTable.allocate -> OpTable.on_completion -> take_lease -> release
+    var lease = _take_opt_lease(pool.acquire())
+    var span = pool.lease_bytes(lease)
+    span[0] = 0x42
+    var tok_write = table.allocate(
+        OpKind.WRITE, lease^, lease_offset=UInt32(0), lease_length=UInt32(16)
+    )
+    var in_use_mid = pool.is_in_use(0)
+    var ev_w = table.on_completion(tok_write.raw, 16, 0, 0)
+    var ev_w_ok = Bool(ev_w)
+    var reclaimed = table.take_lease(tok_write)
+    var rec_idx = reclaimed.index
+    pool.release(reclaimed^)
+    var gen0_after = pool.generation(0)
+    var avail_after = pool.available()
+    var table_free_after = table.free_count()
+
+    # 2. OpTable F_BUFFER completion -> RecvRingTracker.on_kernel_deliver -> take_chunk -> return_chunk
+    var tok_recv = table.allocate(OpKind.RECV_MULTISHOT)
+    var flags = F_MORE | F_BUFFER | (UInt32(3) << 16)
+    var ev_r_opt = table.on_completion(tok_recv.raw, 25, 0, flags)
+    var ev_r = ev_r_opt.take()
+    var raw_buf_id = ev_r.buf_id.unsafe_value()
+    tracker.on_kernel_deliver(raw_buf_id, ev_r)
+    var chunk = tracker.take_chunk(ev_r)
+    var c_idx = chunk.index
+    var c_len = chunk.length
+    var c_gen = chunk.generation
+    tracker.return_chunk(chunk^)
+    var returns = tracker.drain_ring_returns()
+    var ret_len = len(returns)
+    var ret_0 = returns[0]
+
+    _ = table.on_completion(tok_recv.raw, 0, 0, 0)
+    tracker^.close()
+    pool^.close()
+
+    return (
+        in_use_mid and ev_w_ok,
+        avail_after,
+        rec_idx,
+        gen0_after,
+        table_free_after,
+        ret_len,
+        c_idx,
+        c_len,
+        c_gen,
+        Int(raw_buf_id),
+        ret_0,
+    )
+
+
+def test_op_table_pool_and_recv_integration() raises:
+    var r = _run_op_table_integration()
+    assert_true(r[0])
+    assert_equal(r[1], 2)
+    assert_equal(r[2], UInt16(0))
+    assert_equal(r[3], UInt32(1))
+    assert_equal(r[4], 4)
+    assert_equal(r[5], 1)
+    assert_equal(r[6], UInt16(3))
+    assert_equal(r[7], 25)
+    assert_equal(r[8], UInt32(1))
+    assert_equal(r[9], 3)
+    assert_equal(r[10], UInt16(3))
+
+
 def main() raises:
     test_lease_pool_acquire_span_and_release()
     print("[PASS] LeasePool acquire, Span borrow, in_use bitset, and release")
@@ -287,3 +376,5 @@ def main() raises:
     print("[PASS] RecvRingTracker deliver -> take_chunk -> return_chunk")
     test_recv_ring_tracker_reclaim_untaken()
     print("[PASS] RecvRingTracker reclaim_untaken bumps gen and queues returns")
+    test_op_table_pool_and_recv_integration()
+    print("[PASS] OpTable + LeasePool + RecvRingTracker integration")

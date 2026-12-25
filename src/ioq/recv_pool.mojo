@@ -138,6 +138,8 @@ struct RecvRingTracker(Movable):
             abort("RecvRingTracker.take_chunk buffer id out of bounds")
         if event.res < 0:
             abort("RecvRingTracker.take_chunk negative event result")
+        if event.err != 0:
+            abort("RecvRingTracker.take_chunk error event")
         if self._entries[idx].state != RecvBufState.Pending:
             abort("RecvRingTracker.take_chunk buffer is not Pending")
         if event.chunk_generation != self._entries[idx].gen:
