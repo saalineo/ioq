@@ -89,6 +89,7 @@ struct OpKind(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
     comptime RECV_MULTISHOT = OpKind(12)
     comptime READ_FIXED = OpKind(13)
     comptime WRITE_FIXED = OpKind(14)
+    comptime SYNC = OpKind(15)
 
     def __init__(out self, code: UInt8):
         self.code = code
@@ -127,6 +128,8 @@ struct OpKind(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
             return "READ_FIXED"
         if self.code == Self.WRITE_FIXED.code:
             return "WRITE_FIXED"
+        if self.code == Self.SYNC.code:
+            return "SYNC"
         return "UNKNOWN"
 
     def write_to(self, mut writer: Some[Writer]):
