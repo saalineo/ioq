@@ -24,4 +24,6 @@ from src.ioq.op_table import (
     F_SOCK_NONEMPTY,
     F_NOTIF,
 )
+from src.ioq.lease_pool import LeasePool
+from src.ioq.recv_pool import RecvBufState, RecvBufEntry, RecvRingTracker
 from src.ioq.shard import Shard

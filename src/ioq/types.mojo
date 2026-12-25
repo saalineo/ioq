@@ -64,6 +64,10 @@ struct RecvChunk(Movable, not Deinitable):
         """Consume this chunk token and return its underlying buffer slot index."""
         return self.index
 
+    def into_id(deinit self) -> UInt16:
+        """Consume this chunk token and return its underlying buffer ID."""
+        return self.index
+
 
 struct OpKind(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
     """Operation kind stored in OpSlot and completion Events."""
@@ -139,6 +143,7 @@ struct Event(Copyable, Movable):
     var buf_id: Optional[UInt16]
     var final: Bool
     var op_kind: OpKind
+    var chunk_generation: UInt32
 
     def __init__(
         out self,
@@ -149,6 +154,7 @@ struct Event(Copyable, Movable):
         final: Bool = True,
         err: Int32 = 0,
         op_kind: OpKind = OpKind.NONE,
+        chunk_generation: UInt32 = 0,
     ):
         self.token = token
         self.res = res
@@ -157,6 +163,7 @@ struct Event(Copyable, Movable):
         self.buf_id = buf_id
         self.final = final
         self.op_kind = op_kind
+        self.chunk_generation = chunk_generation
 
     def is_err(self) -> Bool:
         return self.err != 0 or self.res < 0
