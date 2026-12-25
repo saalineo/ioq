@@ -65,13 +65,80 @@ struct RecvChunk(Movable, not Deinitable):
         return self.index
 
 
+struct OpKind(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
+    """Operation kind stored in OpSlot and completion Events."""
+
+    var code: UInt8
+
+    comptime NONE = OpKind(0)
+    comptime NOP = OpKind(1)
+    comptime READ = OpKind(2)
+    comptime WRITE = OpKind(3)
+    comptime SEND = OpKind(4)
+    comptime RECV = OpKind(5)
+    comptime ACCEPT = OpKind(6)
+    comptime CONNECT = OpKind(7)
+    comptime CLOSE = OpKind(8)
+    comptime TIMEOUT = OpKind(9)
+    comptime CANCEL = OpKind(10)
+    comptime SEND_ZC = OpKind(11)
+    comptime RECV_MULTISHOT = OpKind(12)
+    comptime READ_FIXED = OpKind(13)
+    comptime WRITE_FIXED = OpKind(14)
+
+    def __init__(out self, code: UInt8):
+        self.code = code
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.code == other.code
+
+    def name(self) -> StaticString:
+        if self.code == Self.NONE.code:
+            return "NONE"
+        if self.code == Self.NOP.code:
+            return "NOP"
+        if self.code == Self.READ.code:
+            return "READ"
+        if self.code == Self.WRITE.code:
+            return "WRITE"
+        if self.code == Self.SEND.code:
+            return "SEND"
+        if self.code == Self.RECV.code:
+            return "RECV"
+        if self.code == Self.ACCEPT.code:
+            return "ACCEPT"
+        if self.code == Self.CONNECT.code:
+            return "CONNECT"
+        if self.code == Self.CLOSE.code:
+            return "CLOSE"
+        if self.code == Self.TIMEOUT.code:
+            return "TIMEOUT"
+        if self.code == Self.CANCEL.code:
+            return "CANCEL"
+        if self.code == Self.SEND_ZC.code:
+            return "SEND_ZC"
+        if self.code == Self.RECV_MULTISHOT.code:
+            return "RECV_MULTISHOT"
+        if self.code == Self.READ_FIXED.code:
+            return "READ_FIXED"
+        if self.code == Self.WRITE_FIXED.code:
+            return "WRITE_FIXED"
+        return "UNKNOWN"
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(self.name())
+
+
 struct Event(Copyable, Movable):
     """Completion event produced by polling an async I/O Backend."""
 
     var token: OpToken
     var res: Int32
+    var err: Int32
     var flags: UInt32
     var buf_id: Optional[UInt16]
+    var final: Bool
+    var op_kind: OpKind
 
     def __init__(
         out self,
@@ -79,20 +146,28 @@ struct Event(Copyable, Movable):
         res: Int32,
         flags: UInt32 = 0,
         buf_id: Optional[UInt16] = None,
+        final: Bool = True,
+        err: Int32 = 0,
+        op_kind: OpKind = OpKind.NONE,
     ):
         self.token = token
         self.res = res
+        self.err = err
         self.flags = flags
         self.buf_id = buf_id
+        self.final = final
+        self.op_kind = op_kind
 
     def is_err(self) -> Bool:
-        return self.res < 0
+        return self.err != 0 or self.res < 0
 
     def error(self, zero_is_eof: Bool = False) -> IoqError:
+        if self.err != 0:
+            return IoqError.from_errno(self.err)
         return IoqError.from_cqe_res(self.res, zero_is_eof)
 
     def bytes_transferred(self) -> Int:
-        return Int(self.res) if self.res >= 0 else 0
+        return Int(self.res) if (self.err == 0 and self.res >= 0) else 0
 
 
 trait Backend:
