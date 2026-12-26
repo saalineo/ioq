@@ -740,3 +740,27 @@ def shim_unregister_buf_ring(
     bgid: Int32,
 ) -> Int32:
     return external_call["ioq_unregister_buf_ring", c_int](ring, c_int(bgid))
+
+
+def shim_sock_nonblock_cloexec() -> Int32:
+    return external_call["ioq_sock_nonblock_cloexec", c_int]()
+
+
+def shim_prep_multishot_accept(
+    sqe: Pointer[IoUringSqe, MutAnyOrigin],
+    fd: Int32,
+    flags: Int32,
+):
+    external_call["ioq_prep_multishot_accept", NoneType](
+        sqe, c_int(fd), c_int(flags)
+    )
+
+
+def shim_prep_recv_multishot(
+    sqe: Pointer[IoUringSqe, MutAnyOrigin],
+    sockfd: Int32,
+    bgid: UInt16,
+):
+    external_call["ioq_prep_recv_multishot", NoneType](
+        sqe, c_int(sockfd), bgid
+    )

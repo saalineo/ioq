@@ -1,11 +1,12 @@
 from std.memory import OpaquePointer, Pointer
 from src.ioq.lease_pool import LeasePool
-from src.ioq.op_table import F_BUFFER, OpTable
+from src.ioq.op_table import F_BUFFER, F_MORE, OpTable
 from src.ioq.recv_pool import RecvBufState, RecvRingTracker
 from src.ioq.token import TokenCodec
 from src.ioq.types import Backend, Event, Lease, OpKind, OpToken, RecvChunk
 from src.sys.liburing import (
     IoUringCqe,
+    IoUringSqe,
     Iovec,
     ring_alloc,
     ring_free,
@@ -17,7 +18,10 @@ from src.sys.liburing import (
     shim_buf_ring_init,
     shim_buf_ring_tail,
     shim_free_aligned,
+    shim_prep_multishot_accept,
+    shim_prep_recv_multishot,
     shim_register_buf_ring,
+    shim_sock_nonblock_cloexec,
     shim_unregister_buf_ring,
     uring_cq_advance,
     uring_cqe_get_data64,
@@ -37,6 +41,8 @@ from src.sys.liburing import (
 comptime _ERRNO_EPERM: Int32 = -1
 comptime _ERRNO_ENOMEM: Int32 = -12
 comptime _ERRNO_ENOSYS: Int32 = -38
+comptime _ERRNO_ENOBUFS: Int32 = -105
+comptime _CQE_BUFFER_SHIFT: UInt32 = 16
 
 
 def format_ring_init_error(rc: Int32) -> String:
@@ -421,6 +427,62 @@ struct UringBackend(Backend, Movable):
             )
         self._buffers_registered = True
 
+    def get_sqe_or_submit(
+        mut self, flush_only: Bool = False
+    ) raises -> Pointer[IoUringSqe, MutAnyOrigin]:
+        """Acquire an SQE; if the SQ is full, flush/submit and retry."""
+        var rptr = self._ring_ptr()
+        var sqe_opt = uring_get_sqe(rptr)
+        if sqe_opt:
+            return sqe_opt.unsafe_value()
+
+        _ = self._buf_ring.flush_returns()
+        var rc = (
+            uring_submit(rptr)
+            if flush_only
+            else uring_submit_and_get_events(rptr)
+        )
+        if rc < 0:
+            raise Error(
+                "get_sqe_or_submit: ring submit failed with errno "
+                + String(rc)
+            )
+
+        sqe_opt = uring_get_sqe(rptr)
+        if not sqe_opt:
+            raise Error("io_uring_get_sqe returned null after submit retry")
+        return sqe_opt.unsafe_value()
+
+    def accept(mut self, listener: Int32) raises -> OpToken:
+        """Submit a multishot `ACCEPT` producing non-blocking `CLOEXEC` fds."""
+        if self._shutting_down:
+            raise Error("UringBackend is shutting down: accept rejected")
+        if not self._ops.has_capacity():
+            raise Error("UringBackend OpTable capacity exhausted")
+
+        var sqe = self.get_sqe_or_submit()
+        var tok = self._ops.allocate(OpKind.ACCEPT)
+        shim_prep_multishot_accept(
+            sqe, listener, shim_sock_nonblock_cloexec()
+        )
+        uring_sqe_set_data64(sqe, tok.raw)
+        return tok
+
+    def receive_stream(mut self, socket: Int32) raises -> OpToken:
+        """Submit a multishot `RECV_MULTISHOT` with `IOSQE_BUFFER_SELECT`."""
+        if self._shutting_down:
+            raise Error(
+                "UringBackend is shutting down: receive_stream rejected"
+            )
+        if not self._ops.has_capacity():
+            raise Error("UringBackend OpTable capacity exhausted")
+
+        var sqe = self.get_sqe_or_submit()
+        var tok = self._ops.allocate(OpKind.RECV_MULTISHOT)
+        shim_prep_recv_multishot(sqe, socket, self._buf_ring.bgid())
+        uring_sqe_set_data64(sqe, tok.raw)
+        return tok
+
     def send(
         mut self,
         fd: Int32,
@@ -433,14 +495,15 @@ struct UringBackend(Backend, Movable):
         if not self._ops.has_capacity():
             self._leases.release(lease^)
             raise Error("UringBackend OpTable capacity exhausted")
-        var sqe_opt = uring_get_sqe(self._ring_ptr())
-        if not sqe_opt:
+        var sqe: Pointer[IoUringSqe, MutAnyOrigin]
+        try:
+            sqe = self.get_sqe_or_submit()
+        except err:
             self._leases.release(lease^)
-            raise Error("io_uring_get_sqe returned null (SQ full)")
+            raise err^
 
         var l_idx = lease.index
         var tok = self._ops.allocate(OpKind.WRITE_FIXED, lease^, UInt32(0), length)
-        var sqe = sqe_opt.unsafe_value()
         var buf_ptr = OpaquePointer[MutAnyOrigin](
             unsafe_from_address=Int(
                 self._leases._storage.unsafe_ptr().unsafe_offset(
@@ -472,14 +535,15 @@ struct UringBackend(Backend, Movable):
         if not self._ops.has_capacity():
             self._leases.release(lease^)
             raise Error("UringBackend OpTable capacity exhausted")
-        var sqe_opt = uring_get_sqe(self._ring_ptr())
-        if not sqe_opt:
+        var sqe: Pointer[IoUringSqe, MutAnyOrigin]
+        try:
+            sqe = self.get_sqe_or_submit()
+        except err:
             self._leases.release(lease^)
-            raise Error("io_uring_get_sqe returned null (SQ full)")
+            raise err^
 
         var l_idx = lease.index
         var tok = self._ops.allocate(OpKind.READ_FIXED, lease^, UInt32(0), length)
-        var sqe = sqe_opt.unsafe_value()
         var buf_ptr = OpaquePointer[MutAnyOrigin](
             unsafe_from_address=Int(
                 self._leases._storage.unsafe_ptr().unsafe_offset(
@@ -507,6 +571,28 @@ struct UringBackend(Backend, Movable):
             raise Error("io_uring_submit failed with errno " + String(rc))
         return Int(rc)
 
+    @staticmethod
+    def process_cqe(
+        mut ops: OpTable,
+        mut buf_ring: ProvidedBufRing,
+        ud: UInt64,
+        res: Int32,
+        flags: UInt32,
+    ) -> Optional[Event]:
+        """Translate a raw CQE into an `Event`, updating `OpTable` and `RecvRingTracker`."""
+        var err = res if res < 0 else Int32(0)
+        var cqe_flags = flags & ~F_MORE if res == _ERRNO_ENOBUFS else flags
+        var ev_opt = ops.on_completion(
+            ud, Int(res), Int(err), cqe_flags
+        )
+        if not ev_opt:
+            return None
+        var ev = ev_opt.take()
+        if (cqe_flags & F_BUFFER) != 0 and res > 0:
+            var bid = UInt16((cqe_flags >> _CQE_BUFFER_SHIFT) & UInt32(0xFFFF))
+            buf_ring.on_kernel_deliver(bid, ev)
+        return ev^
+
     def poll(mut self, mut events: List[Event], max_events: Int) raises -> Int:
         if not self._initialized or max_events <= 0:
             return 0
@@ -528,16 +614,11 @@ struct UringBackend(Backend, Movable):
                 )
                 var res = cqe[].res
                 var flags = cqe[].flags
-                var err = res if res < 0 else Int32(0)
-                var ev_opt = self._ops.on_completion(
-                    ud, Int(res), Int(err), flags
+                var ev_opt = Self.process_cqe(
+                    self._ops, self._buf_ring, ud, res, flags
                 )
                 if ev_opt:
-                    var ev = ev_opt.take()
-                    if (flags & F_BUFFER) != 0 and res >= 0:
-                        var bid = UInt16((flags >> 16) & 0xFFFF)
-                        self._buf_ring.on_kernel_deliver(bid, ev)
-                    events.append(ev^)
+                    events.append(ev_opt.take())
                     delivered += 1
         if n > 0:
             uring_cq_advance(self._ring_ptr(), n)

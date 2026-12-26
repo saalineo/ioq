@@ -7,6 +7,7 @@
 #include <liburing.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -215,6 +216,23 @@ int ioq_unregister_buf_ring(void *ring, int bgid) {
         return -EINVAL;
     }
     return io_uring_unregister_buf_ring((struct io_uring *)ring, bgid);
+}
+
+int ioq_sock_nonblock_cloexec(void) {
+    return SOCK_NONBLOCK | SOCK_CLOEXEC;
+}
+
+void ioq_prep_multishot_accept(void *sqe, int fd, int flags) {
+    struct io_uring_sqe *s = (struct io_uring_sqe *)sqe;
+    io_uring_prep_multishot_accept(s, fd, NULL, NULL, flags);
+    s->flags = 0; /* IOSQE_NONE */
+}
+
+void ioq_prep_recv_multishot(void *sqe, int sockfd, uint16_t bgid) {
+    struct io_uring_sqe *s = (struct io_uring_sqe *)sqe;
+    io_uring_prep_recv_multishot(s, sockfd, NULL, 0, 0);
+    s->flags |= IOSQE_BUFFER_SELECT;
+    s->buf_group = bgid;
 }
 
 int ioq_open_rdonly(const char *path) {

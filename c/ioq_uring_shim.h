@@ -119,6 +119,11 @@ int ioq_register_buf_ring(
 );
 int ioq_unregister_buf_ring(void *ring, int bgid);
 
+/* Multishot accept & recv helpers */
+int ioq_sock_nonblock_cloexec(void);
+void ioq_prep_multishot_accept(void *sqe, int fd, int flags);
+void ioq_prep_recv_multishot(void *sqe, int sockfd, uint16_t bgid);
+
 int ioq_open_rdonly(const char *path);
 int ioq_open_rw_create_trunc(const char *path, int mode);
 ssize_t ioq_write_fd(int fd, const void *buf, size_t len);
