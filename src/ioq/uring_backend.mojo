@@ -409,6 +409,18 @@ struct UringBackend(Backend, Movable):
     def pools_freed(self) -> Bool:
         return self._pools_freed
 
+    def has_capacity(self) -> Bool:
+        return self._ops.has_capacity()
+
+    def acquire_lease(mut self) -> Optional[Lease]:
+        return self._leases.acquire()
+
+    def release_lease(mut self, var lease: Lease):
+        self._leases.release(lease^)
+
+    def take_lease(mut self, token: OpToken) -> Lease:
+        return self._ops.take_lease(token)
+
     def _ring_ptr(mut self) -> OpaquePointer[MutAnyOrigin]:
         return self._ring.unsafe_value().unsafe_origin_cast[MutAnyOrigin]()
 

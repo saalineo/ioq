@@ -183,12 +183,47 @@ struct Event(Copyable, Movable):
 trait Backend:
     """Async I/O backend interface taking linear ownership of `Lease` on submit."""
 
+    def has_capacity(self) -> Bool:
+        """Return True if the backend has capacity for another in-flight op."""
+        return True
+
+    def acquire_lease(mut self) -> Optional[Lease]:
+        """Acquire a buffer Lease from the backend's pool, if available."""
+        return None
+
+    def release_lease(mut self, var lease: Lease):
+        """Return an unused Lease to the backend's pool."""
+        _ = lease^.into_index()
+
+    def take_lease(mut self, token: OpToken) raises -> Lease:
+        """Reclaim the Lease from a completed operation token."""
+        raise Error("Backend.take_lease not implemented")
+
+    def accept(mut self, listener: Int32) raises -> OpToken:
+        """Submit a multishot accept on listener."""
+        raise Error("Backend.accept not implemented")
+
+    def receive_stream(mut self, socket: Int32) raises -> OpToken:
+        """Submit a multishot stream receive on socket."""
+        raise Error("Backend.receive_stream not implemented")
+
     def send(
         mut self,
         fd: Int32,
         var lease: Lease,
         length: UInt32,
     ) raises -> OpToken: ...
+
+    def send(
+        mut self,
+        socket: Int32,
+        var lease: Lease,
+        length: UInt32,
+        offset: UInt32,
+    ) raises -> OpToken:
+        """Submit SEND with an explicit byte offset into lease."""
+        _ = offset
+        return self.send(socket, lease^, length)
 
     def read(
         mut self,

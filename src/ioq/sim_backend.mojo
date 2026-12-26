@@ -672,6 +672,18 @@ struct SimBackend(Backend, Movable):
         """Submit a simulated `SEND` (or `SEND_ZC` when `simulate_zc` is active)."""
         return self._schedule_send(lease^, length, False)
 
+    def send(
+        mut self,
+        socket: Int32,
+        var lease: Lease,
+        length: UInt32,
+        offset: UInt32,
+    ) -> OpToken:
+        """Submit a simulated `SEND` with byte `offset`."""
+        _ = socket
+        _ = offset
+        return self._schedule_send(lease^, length, False)
+
     def send_zc(
         mut self,
         fd: Int32,

@@ -42,3 +42,9 @@ from src.ioq.uring_backend import (
     UringBackend,
     format_ring_init_error,
 )
+from src.ioq.net import (
+    SendOutcome,
+    StreamDispatcher,
+    TcpListener,
+    TcpStream,
+)
