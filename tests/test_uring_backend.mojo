@@ -27,8 +27,10 @@ from src.ioq import (
 )
 from src.sys.liburing import (
     IoUringSqe,
+    shim_monotonic_ns,
     shim_msg_nosignal,
     shim_prep_cancel64,
+    shim_prep_cancel_all,
     shim_prep_close,
     shim_prep_multishot_accept,
     shim_prep_recv_multishot,
@@ -330,6 +332,59 @@ def test_cqe_error_mapping() raises:
     assert_equal(UringBackend.map_cqe_error(Int32(-5)), IO_ERROR)      # -EIO
 
 
+def test_cancel_all_sqe_and_monotonic_clock() raises:
+    var t1 = shim_monotonic_ns()
+    var t2 = shim_monotonic_ns()
+    assert_true(t1 > UInt64(0))
+    assert_true(t2 >= t1)
+
+    var sqe_all = IoUringSqe()
+    shim_prep_cancel_all(
+        Pointer(to=sqe_all).unsafe_origin_cast[MutAnyOrigin]()
+    )
+    var cancel_ud = TokenCodec.encode(TokenCodec.CANCEL, UInt32(0), UInt32(0))
+    uring_sqe_set_data64(
+        Pointer(to=sqe_all).unsafe_origin_cast[MutAnyOrigin](),
+        cancel_ud,
+    )
+    # IORING_ASYNC_CANCEL_ALL (1 << 0) | IORING_ASYNC_CANCEL_ANY (1 << 2) == 5
+    assert_equal(sqe_all.op_flags, UInt32(5))
+    assert_equal(sqe_all.addr_or_splice, UInt64(0))
+    assert_equal(sqe_all.user_data, cancel_ud)
+
+
+def test_uring_backend_wait_and_shutdown() raises:
+    try:
+        var ub = UringBackend(
+            sq_entries=256,
+            op_capacity=64,
+            num_leases=8,
+            lease_size=4096,
+        )
+        var events = List[Event]()
+        # timeout_ns == 0 -> io_uring_submit_and_get_events (DEFER_TASKRUN)
+        var n0 = ub.wait(events, UInt64(0), 64)
+        assert_equal(n0, 0)
+        assert_false(ub.cq_has_overflow())
+        assert_equal(ub.cq_overflow_count(), 0)
+
+        # timeout_ns > 0 -> io_uring_submit_and_wait_timeout (-ETIME handled cleanly)
+        var n1 = ub.wait(events, UInt64(1_000_000), 64)
+        assert_equal(n1, 0)
+
+        # 5-step shutdown
+        var drained = ub.shutdown(UInt64(100_000_000))
+        assert_true(drained)
+        assert_true(ub.is_shutting_down())
+        assert_true(ub.pools_freed())
+        ub^.close()
+        print("[PASS] UringBackend wait(0/timeout), overflow check, and 5-step shutdown")
+    except err:
+        var msg = String(err)
+        assert_true(_contains(msg, "kernel >= 6.1"))
+        print("[PASS] UringBackend wait/shutdown skipped on restricted environment:", msg)
+
+
 def main() raises:
     test_ring_init_diagnostics()
     print("[PASS] UringBackend ENOSYS/EPERM/ENOMEM diagnostics")
@@ -343,4 +398,7 @@ def main() raises:
     print("[PASS] send (MSG_NOSIGNAL), cancel (prep_cancel64), and close SQE prep")
     test_cqe_error_mapping()
     print("[PASS] CQE -errno -> IoqError mapping")
+    test_cancel_all_sqe_and_monotonic_clock()
+    print("[PASS] IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL SQE prep and monotonic clock")
     test_uring_backend_init_and_teardown()
+    test_uring_backend_wait_and_shutdown()

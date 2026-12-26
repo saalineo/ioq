@@ -790,8 +790,36 @@ def shim_prep_cancel64(
     external_call["ioq_prep_cancel64", NoneType](sqe, user_data, c_int(flags))
 
 
+def shim_prep_cancel_all(
+    sqe: Pointer[IoUringSqe, MutAnyOrigin],
+):
+    external_call["ioq_prep_cancel_all", NoneType](sqe)
+
+
 def shim_prep_close(
     sqe: Pointer[IoUringSqe, MutAnyOrigin],
     fd: Int32,
 ):
     external_call["ioq_prep_close", NoneType](sqe, c_int(fd))
+
+
+def shim_monotonic_ns() -> UInt64:
+    return external_call["ioq_monotonic_ns", UInt64]()
+
+
+def shim_submit_and_wait_timeout(
+    ring: OpaquePointer[MutAnyOrigin],
+    timeout_ns: UInt64,
+) -> Int32:
+    var cqe_out = Optional[OpaquePointer[MutAnyOrigin]](None)
+    return external_call["ioq_submit_and_wait_timeout", c_int](
+        ring, Pointer(to=cqe_out), timeout_ns
+    )
+
+
+def shim_cq_has_overflow(ring: OpaquePointer[MutAnyOrigin]) -> Bool:
+    return external_call["ioq_cq_has_overflow", c_int](ring) != 0
+
+
+def shim_cq_ready(ring: OpaquePointer[MutAnyOrigin]) -> UInt32:
+    return external_call["ioq_cq_ready", c_uint](ring)

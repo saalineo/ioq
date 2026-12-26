@@ -18,15 +18,21 @@ from src.sys.liburing import (
     shim_buf_ring_bytes,
     shim_buf_ring_init,
     shim_buf_ring_tail,
+    shim_close_fd,
+    shim_cq_has_overflow,
+    shim_cq_ready,
     shim_free_aligned,
+    shim_monotonic_ns,
     shim_msg_nosignal,
     shim_prep_cancel64,
+    shim_prep_cancel_all,
     shim_prep_close,
     shim_prep_multishot_accept,
     shim_prep_recv_multishot,
     shim_prep_send,
     shim_register_buf_ring,
     shim_sock_nonblock_cloexec,
+    shim_submit_and_wait_timeout,
     shim_unregister_buf_ring,
     uring_cq_advance,
     uring_cqe_get_data64,
@@ -44,8 +50,10 @@ from src.sys.liburing import (
 
 
 comptime _ERRNO_EPERM: Int32 = -1
+comptime _ERRNO_EINTR: Int32 = -4
 comptime _ERRNO_ENOMEM: Int32 = -12
 comptime _ERRNO_ENOSYS: Int32 = -38
+comptime _ERRNO_ETIME: Int32 = -62
 comptime _ERRNO_ENOBUFS: Int32 = -105
 comptime _CQE_BUFFER_SHIFT: UInt32 = 16
 
@@ -303,6 +311,8 @@ struct UringBackend(Backend, Movable):
     var _ops: OpTable
     var _leases: LeasePool
     var _buf_ring: ProvidedBufRing
+    var _cq_overflow_count: Int
+    var _tracked_fds: List[Int32]
 
     def __init__(
         out self,
@@ -344,6 +354,8 @@ struct UringBackend(Backend, Movable):
         self._buf_ring = ProvidedBufRing(
             entries=num_recv_chunks, chunk_size=recv_chunk_size, bgid=recv_bgid
         )
+        self._cq_overflow_count = 0
+        self._tracked_fds = List[Int32]()
 
         var iovecs = self._leases.build_iovecs()
         var reg_rc = uring_register_buffers(
@@ -561,6 +573,7 @@ struct UringBackend(Backend, Movable):
         var tok = self._ops.allocate(OpKind.CLOSE)
         shim_prep_close(sqe, fd)
         uring_sqe_set_data64(sqe, tok.raw)
+        self.untrack_fd(fd)
         return tok
 
     @staticmethod
@@ -664,11 +677,39 @@ struct UringBackend(Backend, Movable):
                     self._ops, self._buf_ring, ud, res, flags
                 )
                 if ev_opt:
-                    events.append(ev_opt.take())
+                    var ev = ev_opt.take()
+                    if ev.op_kind == OpKind.ACCEPT and ev.res >= 0:
+                        self.track_fd(ev.res)
+                    events.append(ev^)
                     delivered += 1
         if n > 0:
             uring_cq_advance(self._ring_ptr(), n)
         return delivered
+
+    def now_ns(self) -> UInt64:
+        return shim_monotonic_ns()
+
+    def cq_overflow_count(self) -> Int:
+        return self._cq_overflow_count
+
+    def cq_has_overflow(mut self) -> Bool:
+        if not self._initialized or not self._ring:
+            return False
+        return shim_cq_has_overflow(self._ring_ptr())
+
+    def track_fd(mut self, fd: Int32):
+        if fd < 0:
+            return
+        for i in range(len(self._tracked_fds)):
+            if self._tracked_fds[i] == fd:
+                return
+        self._tracked_fds.append(fd)
+
+    def untrack_fd(mut self, fd: Int32):
+        for i in range(len(self._tracked_fds)):
+            if self._tracked_fds[i] == fd:
+                _ = self._tracked_fds.pop(i)
+                return
 
     def wait(
         mut self,
@@ -676,18 +717,42 @@ struct UringBackend(Backend, Movable):
         timeout_ns: UInt64,
         max_events: Int = 64,
     ) raises -> Int:
-        _ = timeout_ns
         if not self._initialized:
             return 0
+        # 1. Reclaim any untaken RecvChunks and flush returns to buf_ring before kernel entry.
         _ = self._buf_ring.reclaim_untaken()
         _ = self._buf_ring.flush_returns()
-        var rc = uring_submit_and_get_events(self._ring_ptr())
-        if rc < 0:
-            raise Error(
-                "io_uring_submit_and_get_events failed with errno "
-                + String(rc)
-            )
-        return self.poll(events, max_events)
+
+        var rptr = self._ring_ptr()
+
+        # 2. Kernel entry: DEFER_TASKRUN requires submit_and_get_events when timeout_ns == 0;
+        #    otherwise submit_and_wait_timeout up to timeout_ns.
+        var rc: Int32
+        if timeout_ns == 0:
+            rc = uring_submit_and_get_events(rptr)
+        else:
+            rc = shim_submit_and_wait_timeout(rptr, timeout_ns)
+        if rc < 0 and rc != _ERRNO_ETIME and rc != _ERRNO_EINTR:
+            raise Error("UringBackend.wait failed with errno " + String(rc))
+
+        # 3. Drain up to 64 CQEs per batch via peek_batch + cq_advance.
+        var delivered = self.poll(events, max_events)
+
+        # 4. Detect IORING_SQ_CQ_OVERFLOW and flush remaining CQEs so completions are not lost.
+        if shim_cq_has_overflow(rptr):
+            self._cq_overflow_count += 1
+            while True:
+                var more = self.poll(events, 64)
+                delivered += more
+                if not shim_cq_has_overflow(rptr) and shim_cq_ready(rptr) == 0:
+                    break
+                if more == 0:
+                    _ = uring_submit_and_get_events(rptr)
+                    var flushed = self.poll(events, 64)
+                    delivered += flushed
+                    if flushed == 0:
+                        break
+        return delivered
 
     def reclaim_untaken(mut self) -> Int:
         return self._buf_ring.reclaim_untaken()
@@ -711,6 +776,79 @@ struct UringBackend(Backend, Movable):
 
     def begin_shutdown(mut self):
         self._shutting_down = True
+
+    def try_cancel_all(mut self) -> Bool:
+        """Submit `IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL`, retrying on SQ-full."""
+        if not self._initialized or not self._ring:
+            return True
+        var rptr = self._ring_ptr()
+        var sqe_opt = uring_get_sqe(rptr)
+        if not sqe_opt:
+            _ = self._buf_ring.flush_returns()
+            _ = uring_submit_and_get_events(rptr)
+            sqe_opt = uring_get_sqe(rptr)
+            if not sqe_opt:
+                return False
+        var sqe = sqe_opt.unsafe_value()
+        shim_prep_cancel_all(sqe)
+        uring_sqe_set_data64(
+            sqe, TokenCodec.encode(TokenCodec.CANCEL, UInt32(0), UInt32(0))
+        )
+        _ = uring_submit_and_get_events(rptr)
+        return True
+
+    def close_fds(mut self) -> Int:
+        """Close any remaining tracked file descriptors during clean shutdown."""
+        var closed = 0
+        for i in range(len(self._tracked_fds)):
+            var fd = self._tracked_fds[i]
+            if fd >= 0:
+                _ = shim_close_fd(fd)
+                closed += 1
+        self._tracked_fds.clear()
+        return closed
+
+    def shutdown(
+        mut self,
+        timeout_ns: UInt64 = UInt64(1_000_000_000),
+    ) raises -> Bool:
+        """Execute 5-step real-kernel shutdown:
+        1. Set `shutting_down = True` (rejects new submissions).
+        2. Submit `IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL` (retrying on SQ-full).
+        3. Drain `wait()` until `in_flight_count() == 0` or `now_ns() >= deadline`.
+        4. On clean drain: discard `Completed` slots, reclaim chunks, close fds, free pools.
+        5. On deadline expiry: skip unmap/free without touching active buffers.
+        """
+        self.begin_shutdown()
+        var start_ns = self.now_ns()
+        var deadline_ns = (
+            UInt64.max
+            if timeout_ns > UInt64.max - start_ns
+            else start_ns + timeout_ns
+        )
+        var scratch_events = List[Event]()
+
+        while not self.try_cancel_all():
+            if self.now_ns() >= deadline_ns:
+                break
+            var remaining = deadline_ns - self.now_ns()
+            _ = self.wait(scratch_events, remaining, 64)
+            scratch_events.clear()
+
+        while self.in_flight_count() > 0 and self.now_ns() < deadline_ns:
+            var remaining = deadline_ns - self.now_ns()
+            var polled = self.wait(scratch_events, remaining, 64)
+            scratch_events.clear()
+            if polled == 0 and self.now_ns() >= deadline_ns:
+                break
+
+        if self.in_flight_count() == 0:
+            _ = self.discard_completed()
+            _ = self.reclaim_all_chunks()
+            _ = self.close_fds()
+            self.free_pools()
+            return True
+        return False
 
     def in_flight_count(self) -> Int:
         return self._ops.in_flight_count()

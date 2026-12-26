@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Compile-time ABI checks against system liburing headers */
@@ -247,8 +248,50 @@ void ioq_prep_cancel64(void *sqe, uint64_t user_data, int flags) {
     io_uring_prep_cancel64((struct io_uring_sqe *)sqe, user_data, flags);
 }
 
+void ioq_prep_cancel_all(void *sqe) {
+    io_uring_prep_cancel(
+        (struct io_uring_sqe *)sqe,
+        NULL,
+        IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL
+    );
+}
+
 void ioq_prep_close(void *sqe, int fd) {
     io_uring_prep_close((struct io_uring_sqe *)sqe, fd);
+}
+
+uint64_t ioq_monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+int ioq_submit_and_wait_timeout(void *ring, void **cqe_out, uint64_t timeout_ns) {
+    struct __kernel_timespec ts;
+    ts.tv_sec = (long long)(timeout_ns / 1000000000ULL);
+    ts.tv_nsec = (long long)(timeout_ns % 1000000000ULL);
+    struct io_uring_cqe *cqe = NULL;
+    int rc = io_uring_submit_and_wait_timeout(
+        (struct io_uring *)ring, &cqe, 1, &ts, NULL
+    );
+    if (cqe_out) {
+        *cqe_out = cqe;
+    }
+    return rc;
+}
+
+int ioq_cq_has_overflow(const void *ring) {
+    const struct io_uring *r = (const struct io_uring *)ring;
+    if (!r || !r->sq.kflags) {
+        return 0;
+    }
+    return (*r->sq.kflags & IORING_SQ_CQ_OVERFLOW) != 0 ? 1 : 0;
+}
+
+unsigned ioq_cq_ready(const void *ring) {
+    return io_uring_cq_ready((const struct io_uring *)ring);
 }
 
 int ioq_open_rdonly(const char *path) {

@@ -128,7 +128,14 @@ void ioq_prep_recv_multishot(void *sqe, int sockfd, uint16_t bgid);
 int ioq_msg_nosignal(void);
 void ioq_prep_send(void *sqe, int sockfd, const void *buf, size_t len, int flags);
 void ioq_prep_cancel64(void *sqe, uint64_t user_data, int flags);
+void ioq_prep_cancel_all(void *sqe);
 void ioq_prep_close(void *sqe, int fd);
+
+/* wait, overflow, and monotonic clock helpers */
+uint64_t ioq_monotonic_ns(void);
+int ioq_submit_and_wait_timeout(void *ring, void **cqe_out, uint64_t timeout_ns);
+int ioq_cq_has_overflow(const void *ring);
+unsigned ioq_cq_ready(const void *ring);
 
 int ioq_open_rdonly(const char *path);
 int ioq_open_rw_create_trunc(const char *path, int mode);
