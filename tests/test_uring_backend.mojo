@@ -1,23 +1,38 @@
-from std.memory import Pointer
+from std.memory import OpaquePointer, Pointer
 from std.testing import assert_equal, assert_false, assert_true
 from src.ioq import (
+    BAD_FD,
+    BROKEN_PIPE,
+    CANCELLED,
+    CONN_RESET,
+    EOF,
     Event,
     F_BUFFER,
     F_MORE,
+    INVALID_ARG,
+    IO_ERROR,
     LeasePool,
     NO_BUFS,
+    OK,
     OpKind,
     OpTable,
     OpToken,
     ProvidedBufRing,
     RecvBufState,
+    TIMED_OUT,
+    TokenCodec,
     UringBackend,
+    WOULD_BLOCK,
     format_ring_init_error,
 )
 from src.sys.liburing import (
     IoUringSqe,
+    shim_msg_nosignal,
+    shim_prep_cancel64,
+    shim_prep_close,
     shim_prep_multishot_accept,
     shim_prep_recv_multishot,
+    shim_prep_send,
     shim_sock_nonblock_cloexec,
     uring_sqe_set_data64,
 )
@@ -203,6 +218,118 @@ def test_multishot_sqe_prep_and_cqe_processing() raises:
     pbr.free_buffers()
 
 
+def test_send_cancel_close_sqe_prep() raises:
+    var nosig = shim_msg_nosignal()
+    assert_true(nosig != Int32(0))
+
+    var pool = LeasePool(4, 4096)
+    var ops = OpTable(8)
+    var pbr = ProvidedBufRing(entries=16, chunk_size=4096, bgid=3)
+
+    # 1) send(socket, lease, length, offset) SQE prep with MSG_NOSIGNAL
+    var lease_opt = pool.acquire()
+    var lease = lease_opt^._unsafe_take_element()
+    var l_idx = lease.index
+    var offset = UInt32(128)
+    var length = UInt32(512)
+    var tok = ops.allocate(OpKind.SEND, lease^, offset, length)
+    var expected_addr = Int(
+        pool._storage.unsafe_ptr().unsafe_offset(
+            Int(l_idx) * pool.lease_size() + Int(offset)
+        )
+    )
+    var sqe_send = IoUringSqe()
+    shim_prep_send(
+        Pointer(to=sqe_send).unsafe_origin_cast[MutAnyOrigin](),
+        Int32(17),
+        OpaquePointer[ImmAnyOrigin](unsafe_from_address=expected_addr),
+        length,
+        nosig,
+    )
+    uring_sqe_set_data64(
+        Pointer(to=sqe_send).unsafe_origin_cast[MutAnyOrigin](),
+        tok.raw,
+    )
+    assert_equal(sqe_send.fd, Int32(17))
+    assert_equal(sqe_send.addr_or_splice, UInt64(expected_addr))
+    assert_equal(sqe_send.len, length)
+    assert_equal(sqe_send.op_flags, UInt32(nosig))
+    assert_equal(sqe_send.user_data, tok.raw)
+
+    # 2) cancel(token): request_cancel -> prep_cancel64 -> CANCEL user_data
+    assert_true(ops.request_cancel(tok))
+    assert_false(ops.request_cancel(tok))  # Already Cancelling
+    var cancel_ud = OpTable.cancel_user_data(tok)
+    var decoded_cancel = TokenCodec.decode(cancel_ud)
+    var decoded_op = TokenCodec.decode_token(tok)
+    assert_equal(decoded_cancel.kind, TokenCodec.CANCEL)
+    assert_equal(decoded_cancel.generation, decoded_op.generation)
+    assert_equal(decoded_cancel.index, decoded_op.index)
+
+    var sqe_cancel = IoUringSqe()
+    shim_prep_cancel64(
+        Pointer(to=sqe_cancel).unsafe_origin_cast[MutAnyOrigin](),
+        tok.raw,
+        0,
+    )
+    uring_sqe_set_data64(
+        Pointer(to=sqe_cancel).unsafe_origin_cast[MutAnyOrigin](),
+        cancel_ud,
+    )
+    assert_equal(sqe_cancel.addr_or_splice, tok.raw)
+    assert_equal(sqe_cancel.user_data, cancel_ud)
+
+    # CANCEL CQE is ignored by process_cqe; target -ECANCELED completes slot
+    var cancel_ev = UringBackend.process_cqe(ops, pbr, cancel_ud, Int32(0), UInt32(0))
+    assert_false(Bool(cancel_ev))
+    var target_ev = UringBackend.process_cqe(ops, pbr, tok.raw, Int32(-125), UInt32(0))
+    assert_true(Bool(target_ev))
+    var ev = target_ev.take()
+    assert_true(ev.final)
+    assert_equal(ev.error(), CANCELLED)
+    assert_true(ops.is_completed(tok))
+    var reclaimed_lease = ops.take_lease(tok)
+    pool.release(reclaimed_lease^)
+
+    # 3) close(fd) SQE prep
+    var close_tok = ops.allocate(OpKind.CLOSE)
+    var sqe_close = IoUringSqe()
+    shim_prep_close(
+        Pointer(to=sqe_close).unsafe_origin_cast[MutAnyOrigin](),
+        Int32(23),
+    )
+    uring_sqe_set_data64(
+        Pointer(to=sqe_close).unsafe_origin_cast[MutAnyOrigin](),
+        close_tok.raw,
+    )
+    assert_equal(sqe_close.fd, Int32(23))
+    assert_equal(sqe_close.user_data, close_tok.raw)
+    var close_ev = UringBackend.process_cqe(ops, pbr, close_tok.raw, Int32(0), UInt32(0))
+    assert_true(Bool(close_ev))
+    assert_equal(close_ev.take().error(), OK)
+    assert_equal(ops.active_count(), 0)
+
+    pbr.free_buffers()
+    pool^.close()
+
+
+def test_cqe_error_mapping() raises:
+    assert_equal(UringBackend.map_cqe_error(Int32(64)), OK)
+    assert_equal(UringBackend.map_cqe_error(Int32(0), zero_is_eof=False), OK)
+    assert_equal(UringBackend.map_cqe_error(Int32(0), zero_is_eof=True), EOF)
+    assert_equal(UringBackend.map_cqe_error(Int32(-125)), CANCELLED)   # -ECANCELED
+    assert_equal(UringBackend.map_cqe_error(Int32(-11)), WOULD_BLOCK)  # -EAGAIN
+    assert_equal(UringBackend.map_cqe_error(Int32(-105)), NO_BUFS)     # -ENOBUFS
+    assert_equal(UringBackend.map_cqe_error(Int32(-12)), NO_BUFS)      # -ENOMEM
+    assert_equal(UringBackend.map_cqe_error(Int32(-104)), CONN_RESET)  # -ECONNRESET
+    assert_equal(UringBackend.map_cqe_error(Int32(-103)), CONN_RESET)  # -ECONNABORTED
+    assert_equal(UringBackend.map_cqe_error(Int32(-32)), BROKEN_PIPE)  # -EPIPE
+    assert_equal(UringBackend.map_cqe_error(Int32(-9)), BAD_FD)        # -EBADF
+    assert_equal(UringBackend.map_cqe_error(Int32(-110)), TIMED_OUT)   # -ETIMEDOUT
+    assert_equal(UringBackend.map_cqe_error(Int32(-22)), INVALID_ARG)  # -EINVAL
+    assert_equal(UringBackend.map_cqe_error(Int32(-5)), IO_ERROR)      # -EIO
+
+
 def main() raises:
     test_ring_init_diagnostics()
     print("[PASS] UringBackend ENOSYS/EPERM/ENOMEM diagnostics")
@@ -212,4 +339,8 @@ def main() raises:
     print("[PASS] ProvidedBufRing page-aligned init, publish 0..N-1, and batched recycle")
     test_multishot_sqe_prep_and_cqe_processing()
     print("[PASS] Multishot accept/recv SQE prep and F_BUFFER / -ENOBUFS CQE processing")
+    test_send_cancel_close_sqe_prep()
+    print("[PASS] send (MSG_NOSIGNAL), cancel (prep_cancel64), and close SQE prep")
+    test_cqe_error_mapping()
+    print("[PASS] CQE -errno -> IoqError mapping")
     test_uring_backend_init_and_teardown()

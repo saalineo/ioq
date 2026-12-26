@@ -235,6 +235,22 @@ void ioq_prep_recv_multishot(void *sqe, int sockfd, uint16_t bgid) {
     s->buf_group = bgid;
 }
 
+int ioq_msg_nosignal(void) {
+    return MSG_NOSIGNAL;
+}
+
+void ioq_prep_send(void *sqe, int sockfd, const void *buf, size_t len, int flags) {
+    io_uring_prep_send((struct io_uring_sqe *)sqe, sockfd, buf, len, flags);
+}
+
+void ioq_prep_cancel64(void *sqe, uint64_t user_data, int flags) {
+    io_uring_prep_cancel64((struct io_uring_sqe *)sqe, user_data, flags);
+}
+
+void ioq_prep_close(void *sqe, int fd) {
+    io_uring_prep_close((struct io_uring_sqe *)sqe, fd);
+}
+
 int ioq_open_rdonly(const char *path) {
     int fd = open(path, O_RDONLY);
     return fd < 0 ? -errno : fd;

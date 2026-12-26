@@ -1,4 +1,5 @@
 from std.memory import OpaquePointer, Pointer
+from src.ioq.errors import IoqError
 from src.ioq.lease_pool import LeasePool
 from src.ioq.op_table import F_BUFFER, F_MORE, OpTable
 from src.ioq.recv_pool import RecvBufState, RecvRingTracker
@@ -18,8 +19,12 @@ from src.sys.liburing import (
     shim_buf_ring_init,
     shim_buf_ring_tail,
     shim_free_aligned,
+    shim_msg_nosignal,
+    shim_prep_cancel64,
+    shim_prep_close,
     shim_prep_multishot_accept,
     shim_prep_recv_multishot,
+    shim_prep_send,
     shim_register_buf_ring,
     shim_sock_nonblock_cloexec,
     shim_unregister_buf_ring,
@@ -489,12 +494,27 @@ struct UringBackend(Backend, Movable):
         var lease: Lease,
         length: UInt32,
     ) raises -> OpToken:
+        return self.send(fd, lease^, length, UInt32(0))
+
+    def send(
+        mut self,
+        socket: Int32,
+        var lease: Lease,
+        length: UInt32,
+        offset: UInt32,
+    ) raises -> OpToken:
+        """Submit `IORING_OP_SEND` with `MSG_NOSIGNAL` so closed sockets return `-EPIPE`."""
         if self._shutting_down:
             self._leases.release(lease^)
             raise Error("UringBackend is shutting down: send rejected")
         if not self._ops.has_capacity():
             self._leases.release(lease^)
             raise Error("UringBackend OpTable capacity exhausted")
+        if Int(offset) + Int(length) > lease.capacity:
+            self._leases.release(lease^)
+            raise Error(
+                "UringBackend.send: offset + length exceeds lease capacity"
+            )
         var sqe: Pointer[IoUringSqe, MutAnyOrigin]
         try:
             sqe = self.get_sqe_or_submit()
@@ -503,24 +523,50 @@ struct UringBackend(Backend, Movable):
             raise err^
 
         var l_idx = lease.index
-        var tok = self._ops.allocate(OpKind.WRITE_FIXED, lease^, UInt32(0), length)
-        var buf_ptr = OpaquePointer[MutAnyOrigin](
+        var tok = self._ops.allocate(OpKind.SEND, lease^, offset, length)
+        var buf_ptr = OpaquePointer[ImmAnyOrigin](
             unsafe_from_address=Int(
                 self._leases._storage.unsafe_ptr().unsafe_offset(
-                    Int(l_idx) * self._leases.lease_size()
+                    Int(l_idx) * self._leases.lease_size() + Int(offset)
                 )
             )
         )
-        uring_prep_read_fixed(
+        shim_prep_send(
             sqe,
-            fd,
+            socket,
             buf_ptr,
             length,
-            UInt64(0),
-            Int32(l_idx),
+            shim_msg_nosignal(),
         )
         uring_sqe_set_data64(sqe, tok.raw)
         return tok
+
+    def cancel(mut self, token: OpToken) raises -> Bool:
+        """Request cancellation via `io_uring_prep_cancel64` with `CANCEL` user_data."""
+        if not self._ops.request_cancel(token):
+            return False
+        var sqe = self.get_sqe_or_submit()
+        var cancel_ud = OpTable.cancel_user_data(token)
+        shim_prep_cancel64(sqe, token.raw, 0)
+        uring_sqe_set_data64(sqe, cancel_ud)
+        return True
+
+    def close(mut self, fd: Int32) raises -> OpToken:
+        """Submit `IORING_OP_CLOSE` for `fd`."""
+        if self._shutting_down:
+            raise Error("UringBackend is shutting down: close rejected")
+        if not self._ops.has_capacity():
+            raise Error("UringBackend OpTable capacity exhausted")
+        var sqe = self.get_sqe_or_submit()
+        var tok = self._ops.allocate(OpKind.CLOSE)
+        shim_prep_close(sqe, fd)
+        uring_sqe_set_data64(sqe, tok.raw)
+        return tok
+
+    @staticmethod
+    def map_cqe_error(res: Int32, zero_is_eof: Bool = False) -> IoqError:
+        """Map a CQE `res` value (`-errno`) into a normalized `IoqError`."""
+        return IoqError.from_cqe_res(res, zero_is_eof)
 
     def read(
         mut self,

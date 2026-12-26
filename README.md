@@ -69,9 +69,18 @@ Each `Shard.tick()` runs four steps:
 
 `SimBackend` implements `Backend` on top of `OpTable`, `LeasePool`, `RecvRingTracker`, a SplitMix64-seeded PCG32 PRNG (`SimRng`), and a virtual-time CQE min-heap. It simulates short reads/writes, connection resets and broken pipes, `SEND_ZC` `F_MORE`/`F_NOTIF` pairs, multishot `RECV_MULTISHOT` chunk delivery and `-ENOBUFS`, before/between/after cancel races (including disk ops that ignore cancellation), and configurable SQ-full retries on `cancel_all`.
 
+### `io_uring` backend (`src/ioq/uring_backend.mojo`)
+
+`UringBackend` implements `Backend` on top of `c/ioq_uring_shim.c` and `src/sys/liburing.mojo`:
+
+- Ring setup sets `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQSIZE` with `cq_entries = 4 * sq_entries` (256 SQ / 1024 CQ by default). Initialization failures (`ENOSYS`, `EPERM`, `ENOMEM`) report kernel >= 6.1, container `seccomp`, and `RLIMIT_MEMLOCK` requirements.
+- `LeasePool` slots are registered with `io_uring_register_buffers`. `ProvidedBufRing` allocates page-aligned memory for a power-of-2 `io_uring_buf_ring` and chunk slab, registers it via `io_uring_register_buf_ring`, publishes `0..N-1`, and batches `return_chunk` / `reclaim_untaken` refills before the next kernel entry.
+- `get_sqe_or_submit()` retries after `io_uring_submit_and_get_events` (or `io_uring_submit` when flushing) if the SQ is full. `accept()` submits multishot accept with `SOCK_NONBLOCK | SOCK_CLOEXEC`; `receive_stream()` submits multishot recv with `IOSQE_BUFFER_SELECT`; `send()` submits `IORING_OP_SEND` with `MSG_NOSIGNAL` (taking linear `Lease` ownership); `cancel()` submits `io_uring_prep_cancel64` tagged with `TokenCodec.CANCEL`; and `close()` submits `IORING_OP_CLOSE`. CQE processing extracts `buffer_id` on `F_BUFFER`, marks it `Pending` in `RecvRingTracker`, and maps `-cqe->res` (`ECANCELED`, `EAGAIN`, `ENOBUFS`, `ECONNRESET`, `EPIPE`, `EBADF`, `ETIMEDOUT`, etc.) to `IoqError` (with `-ENOBUFS` setting `final = True`).
+- On teardown, buffers and the ring are unregistered and unmapped only when `in_flight_count() == 0` (skipped on deadline expiry).
+
 ### `io_uring` C shim and M0 layer (`c/`, `ioq/`, `src/sys/`)
 
-The `c/` directory contains `ioq_uring_shim.c` and `ioq_uring_shim.h`, which wrap `liburing-ffi` helpers and export struct layout checks (`ioq_layout_check`) for SQE/CQE/ring offsets. `ioq/` and `src/sys/liburing.mojo` hold the low-level Mojo FFI bindings and ring wrapper used by the M0 tests and benchmarks.
+The `c/` directory contains `ioq_uring_shim.c` and `ioq_uring_shim.h`, which wrap `liburing-ffi` helpers (including inline `buf_ring` and multishot prep wrappers) and export struct layout checks (`ioq_layout_check`) for SQE/CQE/ring offsets. `ioq/` and `src/sys/liburing.mojo` hold the low-level Mojo FFI bindings and ring wrapper used by the M0 tests and benchmarks.
 
 ## Repository layout
 
@@ -93,6 +102,7 @@ src/
     recv_pool.mojo            RecvRingTracker for provided buffer rings
     timer.mojo                TimerQueue min-heap
     sim_backend.mojo          Deterministic SimBackend and SimRng
+    uring_backend.mojo        Linux io_uring Backend and ProvidedBufRing
     shard.mojo                Shard event loop and 5-step shutdown
 tests/
   test_*.mojo                 Unit tests for pools, OpTable, ownership, SimBackend, Shard, shutdown
@@ -148,9 +158,11 @@ python3 tests/test_pool_aborts.py
 python3 tests/test_sim_backend_aborts.py
 ```
 
-Build and run the M0 `liburing` test and benchmark (requires `liburing-ffi`):
+Build and run the `UringBackend` and M0 `liburing` tests and benchmarks (requires `liburing-ffi`):
 
 ```bash
+pixi run bash scripts/build_mojo.sh tests/test_uring_backend.mojo build/test_uring_backend
+./build/test_uring_backend
 pixi run build-tests
 ./build/test_uring
 bash scripts/run_m0_bench.sh

@@ -764,3 +764,34 @@ def shim_prep_recv_multishot(
     external_call["ioq_prep_recv_multishot", NoneType](
         sqe, c_int(sockfd), bgid
     )
+
+
+def shim_msg_nosignal() -> Int32:
+    return external_call["ioq_msg_nosignal", c_int]()
+
+
+def shim_prep_send(
+    sqe: Pointer[IoUringSqe, MutAnyOrigin],
+    sockfd: Int32,
+    buf: OpaquePointer[ImmAnyOrigin],
+    length: UInt32,
+    flags: Int32,
+):
+    external_call["ioq_prep_send", NoneType](
+        sqe, c_int(sockfd), buf, c_size_t(length), c_int(flags)
+    )
+
+
+def shim_prep_cancel64(
+    sqe: Pointer[IoUringSqe, MutAnyOrigin],
+    user_data: UInt64,
+    flags: Int32 = 0,
+):
+    external_call["ioq_prep_cancel64", NoneType](sqe, user_data, c_int(flags))
+
+
+def shim_prep_close(
+    sqe: Pointer[IoUringSqe, MutAnyOrigin],
+    fd: Int32,
+):
+    external_call["ioq_prep_close", NoneType](sqe, c_int(fd))
