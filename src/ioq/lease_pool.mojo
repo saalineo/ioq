@@ -1,6 +1,9 @@
+from std.ffi import c_size_t
+from std.memory import OpaquePointer
 from std.os import abort
 from src.ioq.token import next_generation
 from src.ioq.types import Lease
+from src.sys.liburing import Iovec
 
 
 struct LeasePool(Movable):
@@ -143,6 +146,24 @@ struct LeasePool(Movable):
         self._generations.clear()
         self._num_leases = 0
         self._lease_size = 0
+
+    def build_iovecs(self) -> List[Iovec]:
+        """Build struct iovec entries for every slot in the pool."""
+        var out = List[Iovec](capacity=self._num_leases)
+        if self._num_leases <= 0 or self._lease_size <= 0:
+            return out^
+        var base_ptr = self._storage.unsafe_ptr()
+        for slot in range(self._num_leases):
+            var p = base_ptr.unsafe_offset(slot * self._lease_size)
+            out.append(
+                Iovec(
+                    OpaquePointer[MutUntrackedOrigin](
+                        unsafe_from_address=Int(p)
+                    ),
+                    c_size_t(self._lease_size),
+                )
+            )
+        return out^
 
     def close(deinit self):
         pass
