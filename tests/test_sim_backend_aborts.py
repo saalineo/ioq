@@ -131,6 +131,18 @@ def main():
     sim.return_chunk(ch^)
 """,
     ),
+    (
+        "sim_backend_rejects_after_begin_shutdown",
+        "rejected: shutting down",
+        """\
+from src.ioq import SimBackend
+
+def main():
+    var sim = SimBackend(capacity=4)
+    sim.begin_shutdown()
+    _ = sim.sync(Int32(3))
+""",
+    ),
 ]
 
 

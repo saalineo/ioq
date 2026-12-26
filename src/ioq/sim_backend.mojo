@@ -157,6 +157,12 @@ struct SimBackend(Backend, Movable):
     var _simulate_zc: Bool
     var _max_delay: Int
     var _max_recv_chunks: Int
+    var _shutting_down: Bool
+    var _pools_freed: Bool
+    var _cancel_all_sq_full_remaining: Int
+    var _cancel_all_sq_full_count: Int
+    var _open_fds: List[Int32]
+    var _closed_fds_count: Int
 
     def __init__(
         out self,
@@ -169,6 +175,7 @@ struct SimBackend(Backend, Movable):
         simulate_zc: Bool = True,
         max_delay: Int = 8,
         max_recv_chunks: Int = 4,
+        cancel_all_sq_full_retries: Int = 2,
     ):
         if recv_chunk_size <= 0:
             abort("SimBackend recv_chunk_size must be positive")
@@ -198,12 +205,50 @@ struct SimBackend(Backend, Movable):
         self._simulate_zc = simulate_zc
         self._max_delay = max_delay
         self._max_recv_chunks = max_recv_chunks
+        self._shutting_down = False
+        self._pools_freed = False
+        self._cancel_all_sq_full_remaining = (
+            cancel_all_sq_full_retries if cancel_all_sq_full_retries > 0 else 0
+        )
+        self._cancel_all_sq_full_count = 0
+        self._open_fds = List[Int32]()
+        self._closed_fds_count = 0
 
     def has_capacity(self) -> Bool:
         return self._ops.has_capacity()
 
     def active_ops(self) -> Int:
         return self._ops.active_count()
+
+    def in_flight_count(self) -> Int:
+        return self._ops.in_flight_count()
+
+    def completed_count(self) -> Int:
+        return self._ops.completed_count()
+
+    def is_shutting_down(self) -> Bool:
+        return self._shutting_down
+
+    def pools_freed(self) -> Bool:
+        return self._pools_freed
+
+    def open_fd_count(self) -> Int:
+        return len(self._open_fds)
+
+    def closed_fds_count(self) -> Int:
+        return self._closed_fds_count
+
+    def track_fd(mut self, fd: Int32):
+        for i in range(len(self._open_fds)):
+            if self._open_fds[i] == fd:
+                return
+        self._open_fds.append(fd)
+
+    def inject_cancel_all_sq_full(mut self, retries: Int):
+        self._cancel_all_sq_full_remaining = retries if retries > 0 else 0
+
+    def cancel_all_sq_full_count(self) -> Int:
+        return self._cancel_all_sq_full_count
 
     def free_ops(self) -> Int:
         return self._ops.free_count()
@@ -236,6 +281,8 @@ struct SimBackend(Backend, Movable):
         return self._recv.generation(id)
 
     def acquire_lease(mut self) -> Optional[Lease]:
+        if self._shutting_down or self._pools_freed:
+            return None
         return self._leases.acquire()
 
     def lease_bytes(
@@ -302,6 +349,10 @@ struct SimBackend(Backend, Movable):
         )
 
     def _ensure_capacity(self, op_name: StaticString):
+        if self._shutting_down:
+            abort("SimBackend " + String(op_name) + " rejected: shutting down")
+        if self._pools_freed:
+            abort("SimBackend " + String(op_name) + " rejected: pools freed")
         if not self._ops.has_capacity():
             abort("SimBackend OpTable capacity exhausted in " + String(op_name))
 
@@ -428,6 +479,7 @@ struct SimBackend(Backend, Movable):
 
         var roll = self._rng.next_range(10)
         if roll < 7:
+            self._open_fds.append(new_fd)
             self._stage_cqe(
                 t, tok.raw, new_fd, Int32(0), UInt32(0), False, False, OpKind.ACCEPT, new_fd
             )
@@ -1027,6 +1079,67 @@ struct SimBackend(Backend, Movable):
 
     def reclaim_untaken(mut self) -> Int:
         return self._recv.reclaim_untaken()
+
+    def begin_shutdown(mut self):
+        """Mark SimBackend as shutting down to reject new submissions."""
+        self._shutting_down = True
+
+    def try_cancel_all(mut self) -> Bool:
+        """Simulate `IORING_ASYNC_CANCEL_ANY` with SQ-full retry fault injection."""
+        if self._cancel_all_sq_full_remaining > 0:
+            self._cancel_all_sq_full_remaining -= 1
+            self._cancel_all_sq_full_count += 1
+            return False
+
+        for idx in range(self._ops.capacity()):
+            var slot = self._ops.slot(idx)
+            if slot.state == OpState.InFlight:
+                var tok = TokenCodec.encode_token(
+                    TokenCodec.OP, slot.generation, UInt32(idx)
+                )
+                _ = self.cancel(tok)
+
+        var cancel_any_ud = TokenCodec.encode(TokenCodec.CANCEL, 0, 0)
+        self._stage_cqe(
+            self._clock + UInt64(1),
+            cancel_any_ud,
+            Int32(0),
+            Int32(0),
+            UInt32(0),
+            False,
+            True,
+            OpKind.CANCEL,
+            Int32(0),
+        )
+        self._unsubmitted_ops += 1
+        return True
+
+    def discard_completed(mut self) -> Int:
+        """Discard all `Completed` slots in `OpTable`."""
+        return self._ops.discard_all_completed()
+
+    def reclaim_all_chunks(mut self) -> Int:
+        """Reclaim all `RecvChunk`s and replenish the simulated buffer ring."""
+        var reclaimed = self._recv.reclaim_all()
+        self._replenish_recv_ring()
+        return reclaimed
+
+    def close_fds(mut self) -> Int:
+        """Close all tracked simulated file descriptors."""
+        var count = len(self._open_fds)
+        self._open_fds.clear()
+        self._closed_fds_count += count
+        return count
+
+    def free_pools(mut self):
+        """Free simulated lease and receive-ring pools."""
+        self._leases.free_pool()
+        self._recv.free_pool()
+        self._recv_storage.clear()
+        self._ring_available.clear()
+        self._staged_cqes.clear()
+        self._cq_heap.clear()
+        self._pools_freed = True
 
     def wait(
         mut self,

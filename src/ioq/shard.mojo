@@ -119,6 +119,55 @@ struct TickStats(Copyable, Equatable, Movable):
         )
 
 
+struct ShutdownReport(Copyable, Equatable, Movable):
+    """Summary of an ordered `Shard.shutdown()` sequence."""
+
+    var completed_cleanly: Bool
+    var cancel_all_retries: Int
+    var wait_iterations: Int
+    var completions_dispatched: Int
+    var remaining_in_flight: Int
+    var discarded_completed: Int
+    var reclaimed_chunks: Int
+    var closed_fds: Int
+    var pools_freed: Bool
+
+    def __init__(
+        out self,
+        completed_cleanly: Bool = False,
+        cancel_all_retries: Int = 0,
+        wait_iterations: Int = 0,
+        completions_dispatched: Int = 0,
+        remaining_in_flight: Int = 0,
+        discarded_completed: Int = 0,
+        reclaimed_chunks: Int = 0,
+        closed_fds: Int = 0,
+        pools_freed: Bool = False,
+    ):
+        self.completed_cleanly = completed_cleanly
+        self.cancel_all_retries = cancel_all_retries
+        self.wait_iterations = wait_iterations
+        self.completions_dispatched = completions_dispatched
+        self.remaining_in_flight = remaining_in_flight
+        self.discarded_completed = discarded_completed
+        self.reclaimed_chunks = reclaimed_chunks
+        self.closed_fds = closed_fds
+        self.pools_freed = pools_freed
+
+    def __eq__(self, other: Self) -> Bool:
+        return (
+            self.completed_cleanly == other.completed_cleanly
+            and self.cancel_all_retries == other.cancel_all_retries
+            and self.wait_iterations == other.wait_iterations
+            and self.completions_dispatched == other.completions_dispatched
+            and self.remaining_in_flight == other.remaining_in_flight
+            and self.discarded_completed == other.discarded_completed
+            and self.reclaimed_chunks == other.reclaimed_chunks
+            and self.closed_fds == other.closed_fds
+            and self.pools_freed == other.pools_freed
+        )
+
+
 struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
     """Single-threaded event-loop shard owning a `Backend`, buffer pools,
     `TimerQueue`, and ready task queue.
@@ -138,6 +187,8 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
     var _event_head: Int
     var _op_regs: List[OpRegistration]
     var _timer_wake_tasks: List[Tuple[UInt64, UInt64]]
+    var shutting_down: Bool
+    var _pools_freed: Bool
 
     def __init__(
         out self,
@@ -161,6 +212,8 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
         self._event_head = 0
         self._op_regs = List[OpRegistration](capacity=64)
         self._timer_wake_tasks = List[Tuple[UInt64, UInt64]](capacity=16)
+        self.shutting_down = False
+        self._pools_freed = False
 
     def __init__(
         out self: Shard[SimBackend],
@@ -192,13 +245,23 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
         self._event_head = 0
         self._op_regs = List[OpRegistration](capacity=64)
         self._timer_wake_tasks = List[Tuple[UInt64, UInt64]](capacity=16)
+        self.shutting_down = False
+        self._pools_freed = False
 
     # --- Lease & RecvChunk ownership ---
+
+    def is_shutting_down(self) -> Bool:
+        return self.shutting_down
+
+    def pools_freed(self) -> Bool:
+        return self._pools_freed
 
     def available_leases(self) -> Int:
         return self._leases.available()
 
     def acquire_lease(mut self) raises -> Lease:
+        if self.shutting_down or self._pools_freed:
+            raise Error("Shard is shutting down: cannot acquire lease")
         return self._leases.acquire_or_raise()
 
     def lease_bytes(
@@ -357,6 +420,9 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
         length: UInt32,
         task_id: UInt64 = 0,
     ) raises -> OpToken:
+        if self.shutting_down:
+            self.return_lease(lease^)
+            raise Error("Shard is shutting down: new submissions rejected")
         var tok = self.backend.send(fd, lease^, length)
         if task_id != 0:
             self.register_op_task(tok, task_id)
@@ -370,6 +436,9 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
         offset: UInt64,
         task_id: UInt64 = 0,
     ) raises -> OpToken:
+        if self.shutting_down:
+            self.return_lease(lease^)
+            raise Error("Shard is shutting down: new submissions rejected")
         var tok = self.backend.read(fd, lease^, length, offset)
         if task_id != 0:
             self.register_op_task(tok, task_id)
@@ -557,6 +626,113 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
             events_polled=polled,
             completions_dispatched=dispatched,
             timers_fired=fired,
+        )
+
+    def _drain_pending_events(mut self) -> Int:
+        var dispatched = 0
+        while self._event_head < len(self._events):
+            var ev = self._events[self._event_head].copy()
+            self._event_head += 1
+            self._dispatch_event(ev)
+            dispatched += 1
+        self._events.clear()
+        self._event_head = 0
+        return dispatched
+
+    def shutdown(
+        mut self,
+        timeout_ns: UInt64 = UInt64(1_000_000_000),
+    ) raises -> ShutdownReport:
+        """Execute the 5-step ordered shutdown sequence:
+        1. Set `shutting_down = True` (rejects new submissions).
+        2. Submit `cancel_all` (`IORING_ASYNC_CANCEL_ANY`), retrying on SQ-full.
+        3. Loop `wait` + dispatch until `in_flight_count() == 0` or `now_ns >= deadline`.
+        4. If completed within deadline: `discard` Completed slots, reclaim all
+           `RecvChunk`s, close simulated fds, and free pools.
+        5. If deadline exceeded: skip unmap/free and exit cleanly without
+           touching active buffers.
+        """
+        # Step 1: Reject new submissions.
+        self.shutting_down = True
+        self.backend.begin_shutdown()
+
+        var start_ns = self.now_ns()
+        var shutdown_deadline_ns = (
+            UInt64.max
+            if timeout_ns > UInt64.max - start_ns
+            else start_ns + timeout_ns
+        )
+
+        # Step 2: Submit cancel_all with SQ-full retry loop.
+        var cancel_retries = 0
+        var dispatched_total = 0
+        while not self.backend.try_cancel_all():
+            cancel_retries += 1
+            if self.now_ns() >= shutdown_deadline_ns:
+                break
+            var remaining = shutdown_deadline_ns - self.now_ns()
+            var step_ns = UInt64(1) if remaining > UInt64(0) else UInt64(0)
+            _ = self.backend.wait(self._events, step_ns, Self.COMPLETION_BUDGET)
+            dispatched_total += self._drain_pending_events()
+
+        # Step 3: Loop wait + dispatch until in_flight_count == 0 or deadline reached.
+        var wait_iters = 0
+        while (
+            self.backend.in_flight_count() > 0
+            and self.now_ns() < shutdown_deadline_ns
+        ):
+            wait_iters += 1
+            var remaining = shutdown_deadline_ns - self.now_ns()
+            var polled = self.backend.wait(
+                self._events, remaining, Self.COMPLETION_BUDGET
+            )
+            dispatched_total += self._drain_pending_events()
+            if polled == 0 and self.now_ns() >= shutdown_deadline_ns:
+                break
+
+        # Step 4 vs Step 5:
+        var remaining_in_flight = self.backend.in_flight_count()
+        if remaining_in_flight == 0:
+            var discarded = self.backend.discard_completed()
+            var reclaimed = self.backend.reclaim_all_chunks()
+            for i in range(len(self._local_chunk_active)):
+                self._local_chunk_active[i] = False
+            var closed = self.backend.close_fds()
+
+            self._leases.free_pool()
+            self._local_chunk_active.clear()
+            self._ready_tasks.clear()
+            self._ready_head = 0
+            self._events.clear()
+            self._event_head = 0
+            self._op_regs.clear()
+            self._timer_wake_tasks.clear()
+            self.backend.free_pools()
+            self._pools_freed = True
+
+            return ShutdownReport(
+                completed_cleanly=True,
+                cancel_all_retries=cancel_retries,
+                wait_iterations=wait_iters,
+                completions_dispatched=dispatched_total,
+                remaining_in_flight=0,
+                discarded_completed=discarded,
+                reclaimed_chunks=reclaimed,
+                closed_fds=closed,
+                pools_freed=True,
+            )
+
+        # Step 5: Deadline exceeded - skip unmap/free, exit cleanly.
+        return ShutdownReport(
+            completed_cleanly=False,
+            cancel_all_retries=cancel_retries,
+            wait_iterations=wait_iters,
+            completions_dispatched=dispatched_total,
+            remaining_in_flight=remaining_in_flight,
+            discarded_completed=0,
+            reclaimed_chunks=0,
+            closed_fds=0,
+            pools_freed=False,
         )
 
     def close(deinit self):

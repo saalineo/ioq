@@ -120,6 +120,23 @@ struct OpTable(Movable):
     def active_count(self) -> Int:
         return self._capacity - len(self._free_list)
 
+    def in_flight_count(self) -> Int:
+        """Return count of slots currently in InFlight or Cancelling state."""
+        var count = 0
+        for i in range(self._capacity):
+            var st = self._slots[i].state
+            if st == OpState.InFlight or st == OpState.Cancelling:
+                count += 1
+        return count
+
+    def completed_count(self) -> Int:
+        """Return count of slots currently in Completed state."""
+        var count = 0
+        for i in range(self._capacity):
+            if self._slots[i].state == OpState.Completed:
+                count += 1
+        return count
+
     def has_capacity(self) -> Bool:
         return len(self._free_list) > 0
 
@@ -366,3 +383,15 @@ struct OpTable(Movable):
         """Discard a Completed slot's lease/metadata and free the slot."""
         var idx = self._validate_completed(token, "OpTable.discard")
         self._free_slot(idx)
+
+    def discard_all_completed(mut self) -> Int:
+        """Call `discard` on every slot in `Completed` state and return the count."""
+        var discarded = 0
+        for idx in range(self._capacity):
+            if self._slots[idx].state == OpState.Completed:
+                var tok = TokenCodec.encode_token(
+                    TokenCodec.OP, self._slots[idx].generation, UInt32(idx)
+                )
+                self.discard(tok)
+                discarded += 1
+        return discarded

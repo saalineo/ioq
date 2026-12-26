@@ -244,3 +244,34 @@ trait Backend:
             unsafe_ptr=Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=0),
             length=0,
         )
+
+    def begin_shutdown(mut self):
+        """Mark backend as shutting down to reject new submissions."""
+        pass
+
+    def try_cancel_all(mut self) -> Bool:
+        """Attempt to submit a cancel-all (IORING_ASYNC_CANCEL_ANY) request.
+
+        Returns False if the submission queue is full and the caller must retry.
+        """
+        return True
+
+    def in_flight_count(self) -> Int:
+        """Return number of operations currently in flight."""
+        return 0
+
+    def discard_completed(mut self) -> Int:
+        """Discard any `Completed` operation slots and return the count."""
+        return 0
+
+    def reclaim_all_chunks(mut self) -> Int:
+        """Return/reclaim all receive chunks during clean shutdown."""
+        return self.reclaim_untaken()
+
+    def close_fds(mut self) -> Int:
+        """Close any tracked file descriptors during clean shutdown."""
+        return 0
+
+    def free_pools(mut self):
+        """Free backend buffer pools during clean shutdown."""
+        pass

@@ -186,5 +186,24 @@ struct RecvRingTracker(Movable):
         self._ring_returns = List[UInt16](capacity=self._num_chunks)
         return drained^
 
+    def reclaim_all(mut self) -> Int:
+        """Reclaim all `Pending` and `Taken` buffers back to `Idle` and bump generations."""
+        var reclaimed = 0
+        for idx in range(self._num_chunks):
+            if self._entries[idx].state != RecvBufState.Idle:
+                self._entries[idx].state = RecvBufState.Idle
+                self._entries[idx].gen = next_generation(
+                    self._entries[idx].gen
+                )
+                self._ring_returns.append(UInt16(idx))
+                reclaimed += 1
+        return reclaimed
+
+    def free_pool(mut self):
+        """Release tracker metadata during clean shutdown."""
+        self._entries.clear()
+        self._ring_returns.clear()
+        self._num_chunks = 0
+
     def close(deinit self):
         pass

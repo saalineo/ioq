@@ -135,5 +135,14 @@ struct LeasePool(Movable):
         self._generations[slot] = next_generation(self._generations[slot])
         self._free_list.append(idx)
 
+    def free_pool(mut self):
+        """Release all slab storage and metadata during clean shutdown."""
+        self._storage.clear()
+        self._free_list.clear()
+        self._in_use.clear()
+        self._generations.clear()
+        self._num_leases = 0
+        self._lease_size = 0
+
     def close(deinit self):
         pass

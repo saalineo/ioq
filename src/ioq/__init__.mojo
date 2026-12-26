@@ -33,6 +33,7 @@ from src.ioq.shard import (
     OpRegistration,
     ReadyTask,
     Shard,
+    ShutdownReport,
     TaskCallback,
     TickStats,
 )
