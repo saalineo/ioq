@@ -1,0 +1,157 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="ioq logo" width="140" />
+</p>
+
+# ioq
+
+`ioq` is an async I/O runtime for Mojo (`>= 1.3.0`) built on Linux `io_uring` and a deterministic virtual-time simulator.
+
+The core runtime lives in `src/ioq/` and enforces buffer ownership at compile time using Mojo's linear (`not Deinitable`) types, generation-tagged 64-bit completion tokens, a single-threaded `Shard` event loop, and a 5-step ordered shutdown sequence. Everything above the `Backend` trait runs identically against `SimBackend` so cancellation races, short I/O, buffer-ring exhaustion, and shutdown timeouts can be fuzzed across millions of seeds before touching kernel rings.
+
+## Architecture
+
+### Linear buffer ownership (`src/ioq/types.mojo`)
+
+`Lease` and `RecvChunk` are `Movable, not Deinitable`. They cannot be copied or silently dropped at the end of a scope or on an early return:
+
+- `Shard.acquire_lease()` hands out a `Lease` backed by `LeasePool`.
+- `Shard.lease_bytes(lease)` returns a `Span[UInt8, origin_of(self, lease)]` tied to both the `Shard` and the `Lease`, so reading the span after `submit_send`, `submit_read`, or `return_lease` is a compile error.
+- Passing `lease^` to `Backend.send()` or `Backend.read()` transfers ownership into `OpTable`. The caller only gets the `Lease` back via `take_lease(token)` after the operation finishes.
+- `RecvChunk` follows the same rule for multishot receives: `take_chunk(event)` claims it, `chunk_bytes(chunk)` borrows a read-only `Span` tied to `origin_of(self, chunk)`, and `return_chunk(chunk^)` hands it back to the buffer ring.
+
+`tests/compile_fail/` contains 16 negative tests verifying that the Mojo compiler rejects drops, copies, and use-after-return on `Lease`, `RecvChunk`, and their borrowed `Span`s.
+
+### Token packing and `OpTable` (`src/ioq/token.mojo`, `src/ioq/op_table.mojo`)
+
+Every `io_uring` submission packs a 64-bit `user_data` value via `TokenCodec`:
+
+```
+bits 63..56 (8b)   kind        (OP = 1, CANCEL = 2, MSG = 3)
+bits 55..32 (24b)  generation  (wraps at 0x00FF_FFFF)
+bits 31..0  (32b)  index       (slot index in OpTable)
+```
+
+`OpTable` manages fixed-capacity operation slots through:
+
+```
+Free -> InFlight -> [Cancelling] -> Completed -> Free   (ops holding a Lease)
+Free -> InFlight -> [Cancelling] -> Free                (ops without a Lease)
+```
+
+- `on_completion()` checks `kind`, `index`, `generation`, and slot state before updating anything. Stale CQEs from earlier generations or wrong kinds are dropped without mutating state.
+- Zero-copy sends (`SEND_ZC`) handle `F_MORE` followed by `F_NOTIF`, holding the `Lease` until the notification CQE arrives.
+- `discard(token)` and `discard_all_completed()` drop `Completed` slots when reclaiming leases individually is not needed (such as during clean shutdown).
+
+### Receive buffer ring (`src/ioq/recv_pool.mojo`)
+
+`RecvRingTracker` tracks provided receive buffers across three states (`Idle`, `Pending`, `Taken`) with per-buffer generation counters. When the kernel (or simulator) delivers a chunk, its buffer moves `Idle -> Pending` with a bumped generation. If the caller does not claim it with `take_chunk()` before the next `wait()`, `reclaim_untaken()` moves it back to `Idle`, bumps its generation so the old `Event` can no longer be taken, and queues the buffer ID for return to the ring.
+
+### `Shard` event loop and ordered shutdown (`src/ioq/shard.mojo`)
+
+`Shard[B: Backend]` owns a backend, a `LeasePool`, a `TimerQueue` (min-heap with `UInt64` nanosecond deadlines), a ready-task queue, and operation registrations.
+
+Each `Shard.tick()` runs four steps:
+
+1. Drain ready tasks up to `TASK_BUDGET` (64).
+2. Compute `timeout_ns` from `TimerQueue.next_deadline_ns()` (or `0` if ready tasks remain) and call `backend.wait()`.
+3. Dispatch up to `COMPLETION_BUDGET` (64) completions to registered handlers and task wakeups.
+4. Pop and fire all timers with `deadline_ns <= now_ns()`.
+
+`Shard.shutdown(timeout_ns)` runs a 5-step sequence:
+
+1. Set `shutting_down = True` on both `Shard` and `Backend`, rejecting new `acquire_lease()`, `submit_send()`, and `submit_read()` calls (and aborting direct `SimBackend` submissions).
+2. Call `backend.try_cancel_all()` (`IORING_ASYNC_CANCEL_ANY` equivalent), looping `wait()` + dispatch on SQ-full retries until accepted or the deadline expires.
+3. Loop `wait()` + dispatch until `in_flight_count() == 0` or `now_ns() >= shutdown_deadline_ns`.
+4. If all in-flight operations drained within the deadline: discard any `Completed` slots, reclaim all `RecvChunk`s, close tracked fds, and free pools.
+5. If the deadline expired with operations still in flight: skip unmap/free and return cleanly without touching active buffers.
+
+### Deterministic simulator (`src/ioq/sim_backend.mojo`)
+
+`SimBackend` implements `Backend` on top of `OpTable`, `LeasePool`, `RecvRingTracker`, a SplitMix64-seeded PCG32 PRNG (`SimRng`), and a virtual-time CQE min-heap. It simulates short reads/writes, connection resets and broken pipes, `SEND_ZC` `F_MORE`/`F_NOTIF` pairs, multishot `RECV_MULTISHOT` chunk delivery and `-ENOBUFS`, before/between/after cancel races (including disk ops that ignore cancellation), and configurable SQ-full retries on `cancel_all`.
+
+### `io_uring` C shim and M0 layer (`c/`, `ioq/`, `src/sys/`)
+
+The `c/` directory contains `ioq_uring_shim.c` and `ioq_uring_shim.h`, which wrap `liburing-ffi` helpers and export struct layout checks (`ioq_layout_check`) for SQE/CQE/ring offsets. `ioq/` and `src/sys/liburing.mojo` hold the low-level Mojo FFI bindings and ring wrapper used by the M0 tests and benchmarks.
+
+## Repository layout
+
+```
+assets/
+  logo.svg                    Project logo
+c/
+  ioq_uring_shim.h/.c         liburing-ffi C shim and struct layout verification
+ioq/
+  ring.mojo, uring_ffi.mojo   M0 io_uring ring wrapper and FFI bindings
+src/
+  sys/liburing.mojo           liburing-ffi declarations
+  ioq/
+    errors.mojo               Platform-neutral IoqError codes (Linux / Darwin errno mapping)
+    token.mojo                64-bit TokenCodec and wraparound generation counter
+    types.mojo                OpToken, OpKind, Lease, RecvChunk, Event, Backend trait
+    op_table.mojo             OpTable state machine and slot lifecycle
+    lease_pool.mojo           Fixed-slab LeasePool with in-use and generation checks
+    recv_pool.mojo            RecvRingTracker for provided buffer rings
+    timer.mojo                TimerQueue min-heap
+    sim_backend.mojo          Deterministic SimBackend and SimRng
+    shard.mojo                Shard event loop and 5-step shutdown
+tests/
+  test_*.mojo                 Unit tests for pools, OpTable, ownership, SimBackend, Shard, shutdown
+  sim_fuzz.mojo               1,000,000-seed fuzzer with --seed replay
+  test_compile_fail.py        Compile-fail checks for linear types and Span lifetimes
+  test_pool_aborts.py         Runtime abort-guard checks for LeasePool and RecvRingTracker
+  test_sim_backend_aborts.py  Runtime abort-guard checks for SimBackend
+bench/
+  m0_c_baseline.c             M0 C liburing baseline
+  m0_mojo_liburing.mojo       M0 Mojo liburing-ffi benchmark
+  bench_uring.c/.mojo         Ring throughput benchmarks
+scripts/
+  build_mojo.sh               Compiles C shim and links a Mojo binary against liburing-ffi
+  run_m0_bench.sh             Builds and runs the M0 C vs. Mojo comparison
+```
+
+## Prerequisites
+
+- [Pixi](https://pixi.sh/) (manages `mojo >= 1.3.0,<2`)
+- `cc`, `ar`, `pkg-config`, and `liburing-ffi` (required for `c/ioq_uring_shim.c` and the M0 `io_uring` tests/benchmarks; not required to run the `src/ioq` simulator tests)
+- Python 3 (for the compile-fail and abort-guard test runners)
+
+## Running tests
+
+Run the `src/ioq` Mojo test suites:
+
+```bash
+for f in \
+  tests/test_token_and_errors.mojo \
+  tests/test_lease_and_recv_pool.mojo \
+  tests/test_op_table.mojo \
+  tests/test_ownership.mojo \
+  tests/test_sim_backend.mojo \
+  tests/test_shard_and_timer.mojo \
+  tests/test_shutdown.mojo; do
+  pixi run mojo -I . "$f"
+done
+```
+
+Build and run the 1,000,000-seed simulator fuzzer (or replay a specific seed):
+
+```bash
+pixi run mojo build -I . tests/sim_fuzz.mojo -o build/sim_fuzz
+./build/sim_fuzz
+./build/sim_fuzz --seed 42
+```
+
+Run the compile-fail and runtime abort-guard suites:
+
+```bash
+pixi run test-compile-fail
+python3 tests/test_pool_aborts.py
+python3 tests/test_sim_backend_aborts.py
+```
+
+Build and run the M0 `liburing` test and benchmark (requires `liburing-ffi`):
+
+```bash
+pixi run build-tests
+./build/test_uring
+bash scripts/run_m0_bench.sh
+```

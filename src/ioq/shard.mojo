@@ -189,6 +189,8 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
     var _timer_wake_tasks: List[Tuple[UInt64, UInt64]]
     var shutting_down: Bool
     var _pools_freed: Bool
+    var _record_dispatched_events: Bool
+    var _dispatched_events: List[Event]
 
     def __init__(
         out self,
@@ -214,6 +216,8 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
         self._timer_wake_tasks = List[Tuple[UInt64, UInt64]](capacity=16)
         self.shutting_down = False
         self._pools_freed = False
+        self._record_dispatched_events = False
+        self._dispatched_events = List[Event]()
 
     def __init__(
         out self: Shard[SimBackend],
@@ -247,6 +251,8 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
         self._timer_wake_tasks = List[Tuple[UInt64, UInt64]](capacity=16)
         self.shutting_down = False
         self._pools_freed = False
+        self._record_dispatched_events = False
+        self._dispatched_events = List[Event]()
 
     # --- Lease & RecvChunk ownership ---
 
@@ -255,6 +261,14 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
 
     def pools_freed(self) -> Bool:
         return self._pools_freed
+
+    def enable_event_recording(mut self, enabled: Bool = True):
+        self._record_dispatched_events = enabled
+
+    def drain_dispatched_events(mut self) -> List[Event]:
+        var out = self._dispatched_events^
+        self._dispatched_events = List[Event]()
+        return out^
 
     def available_leases(self) -> Int:
         return self._leases.available()
@@ -519,6 +533,8 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
         return (dl - now) if dl > now else UInt64(0)
 
     def _dispatch_event(mut self, event: Event):
+        if self._record_dispatched_events:
+            self._dispatched_events.append(event.copy())
         var i = 0
         while i < len(self._op_regs):
             if self._op_regs[i].token == event.token:
