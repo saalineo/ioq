@@ -683,3 +683,60 @@ def shim_unlink_path(path: String) -> Int32:
     )
     _ = path_z^
     return rc
+
+
+def shim_buf_ring_bytes(entries: UInt32) -> Int:
+    return Int(external_call["ioq_buf_ring_bytes", c_size_t](c_uint(entries)))
+
+
+def shim_buf_ring_init(br: OpaquePointer[MutAnyOrigin]):
+    external_call["ioq_buf_ring_init", NoneType](br)
+
+
+def shim_buf_ring_add(
+    br: OpaquePointer[MutAnyOrigin],
+    addr: OpaquePointer[MutAnyOrigin],
+    length: UInt32,
+    bid: UInt16,
+    mask: Int32,
+    buf_offset: Int32,
+):
+    external_call["ioq_buf_ring_add", NoneType](
+        br,
+        addr,
+        c_uint(length),
+        bid,
+        c_int(mask),
+        c_int(buf_offset),
+    )
+
+
+def shim_buf_ring_advance(br: OpaquePointer[MutAnyOrigin], count: Int32):
+    external_call["ioq_buf_ring_advance", NoneType](br, c_int(count))
+
+
+def shim_buf_ring_tail(br: OpaquePointer[ImmAnyOrigin]) -> UInt16:
+    return external_call["ioq_buf_ring_tail", UInt16](br)
+
+
+def shim_register_buf_ring(
+    ring: OpaquePointer[MutAnyOrigin],
+    br: OpaquePointer[MutAnyOrigin],
+    entries: UInt32,
+    bgid: UInt16,
+    flags: UInt32 = 0,
+) -> Int32:
+    return external_call["ioq_register_buf_ring", c_int](
+        ring,
+        br,
+        c_uint(entries),
+        bgid,
+        c_uint(flags),
+    )
+
+
+def shim_unregister_buf_ring(
+    ring: OpaquePointer[MutAnyOrigin],
+    bgid: Int32,
+) -> Int32:
+    return external_call["ioq_unregister_buf_ring", c_int](ring, c_int(bgid))

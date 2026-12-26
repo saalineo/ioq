@@ -1,14 +1,24 @@
 from std.memory import OpaquePointer, Pointer
 from src.ioq.lease_pool import LeasePool
-from src.ioq.op_table import OpTable
+from src.ioq.op_table import F_BUFFER, OpTable
+from src.ioq.recv_pool import RecvBufState, RecvRingTracker
 from src.ioq.token import TokenCodec
-from src.ioq.types import Backend, Event, Lease, OpKind, OpToken
+from src.ioq.types import Backend, Event, Lease, OpKind, OpToken, RecvChunk
 from src.sys.liburing import (
     IoUringCqe,
     Iovec,
     ring_alloc,
     ring_free,
     ring_init,
+    shim_alloc_aligned,
+    shim_buf_ring_add,
+    shim_buf_ring_advance,
+    shim_buf_ring_bytes,
+    shim_buf_ring_init,
+    shim_buf_ring_tail,
+    shim_free_aligned,
+    shim_register_buf_ring,
+    shim_unregister_buf_ring,
     uring_cq_advance,
     uring_cqe_get_data64,
     uring_get_sqe,
@@ -57,13 +67,219 @@ def format_ring_init_error(rc: Int32) -> String:
     )
 
 
+struct ProvidedBufRing(Movable):
+    """Page-aligned `io_uring_buf_ring` + chunk slab backed by `RecvRingTracker`.
+
+    Publishes all `0..entries-1` buffer IDs on initialization and batches
+    `return_chunk` / `reclaim_untaken` refills before the next kernel entry.
+    """
+
+    var _br: Optional[OpaquePointer[MutUntrackedOrigin]]
+    var _slab: Optional[OpaquePointer[MutUntrackedOrigin]]
+    var _entries: Int
+    var _chunk_size: Int
+    var _bgid: UInt16
+    var _mask: Int32
+    var _tracker: RecvRingTracker
+    var _registered: Bool
+
+    def __init__(
+        out self,
+        entries: Int = 256,
+        chunk_size: Int = 4096,
+        bgid: UInt16 = 0,
+    ) raises:
+        if entries <= 0 or entries > 65536 or (entries & (entries - 1)) != 0:
+            raise Error(
+                "ProvidedBufRing entries must be a power of 2 in 1..65536"
+            )
+        if chunk_size <= 0:
+            raise Error("ProvidedBufRing chunk_size must be positive")
+
+        var br_bytes = shim_buf_ring_bytes(UInt32(entries))
+        var br_opt = shim_alloc_aligned(4096, br_bytes)
+        if not br_opt:
+            raise Error("ProvidedBufRing ioq_alloc_aligned(br) failed")
+
+        var slab_opt = shim_alloc_aligned(4096, entries * chunk_size)
+        if not slab_opt:
+            shim_free_aligned(br_opt.unsafe_value())
+            raise Error("ProvidedBufRing ioq_alloc_aligned(slab) failed")
+
+        self._br = br_opt
+        self._slab = slab_opt
+        self._entries = entries
+        self._chunk_size = chunk_size
+        self._bgid = bgid
+        self._mask = Int32(entries - 1)
+        self._tracker = RecvRingTracker(entries)
+        self._registered = False
+
+        var br_mut = br_opt.unsafe_value().unsafe_origin_cast[MutAnyOrigin]()
+        shim_buf_ring_init(br_mut)
+
+        var slab_addr = Int(slab_opt.unsafe_value())
+        for bid in range(entries):
+            var addr = OpaquePointer[MutAnyOrigin](
+                unsafe_from_address=slab_addr + bid * chunk_size
+            )
+            shim_buf_ring_add(
+                br_mut,
+                addr,
+                UInt32(chunk_size),
+                UInt16(bid),
+                self._mask,
+                Int32(bid),
+            )
+        shim_buf_ring_advance(br_mut, Int32(entries))
+
+    def entries(self) -> Int:
+        return self._entries
+
+    def chunk_size(self) -> Int:
+        return self._chunk_size
+
+    def bgid(self) -> UInt16:
+        return self._bgid
+
+    def is_registered(self) -> Bool:
+        return self._registered
+
+    def tail(self) -> UInt16:
+        if not self._br:
+            return UInt16(0)
+        return shim_buf_ring_tail(
+            self._br.unsafe_value()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmAnyOrigin]()
+        )
+
+    def state(self, id: UInt16) -> RecvBufState:
+        return self._tracker.state(id)
+
+    def generation(self, id: UInt16) -> UInt32:
+        return self._tracker.generation(id)
+
+    def pending_return_count(self) -> Int:
+        return self._tracker.pending_ring_return_count()
+
+    def register(mut self, ring: OpaquePointer[MutAnyOrigin]) raises:
+        if not self._br:
+            raise Error("ProvidedBufRing buffer ring is not allocated")
+        var rc = shim_register_buf_ring(
+            ring,
+            self._br.unsafe_value().unsafe_origin_cast[MutAnyOrigin](),
+            UInt32(self._entries),
+            self._bgid,
+            0,
+        )
+        if rc < 0:
+            raise Error(
+                "io_uring_register_buf_ring failed with errno "
+                + String(rc)
+                + " (requires Linux kernel >= 5.19 / 6.1 and RLIMIT_MEMLOCK)"
+            )
+        self._registered = True
+
+    def unregister(mut self, ring: OpaquePointer[MutAnyOrigin]):
+        if self._registered:
+            _ = shim_unregister_buf_ring(ring, Int32(self._bgid))
+            self._registered = False
+
+    def on_kernel_deliver(mut self, bid: UInt16, mut event: Event):
+        self._tracker.on_kernel_deliver(bid, event)
+
+    def take_chunk(mut self, event: Event) -> RecvChunk:
+        return self._tracker.take_chunk(event)
+
+    def return_chunk(mut self, var chunk: RecvChunk):
+        self._tracker.return_chunk(chunk^)
+
+    def reclaim_untaken(mut self) -> Int:
+        return self._tracker.reclaim_untaken()
+
+    def reclaim_all(mut self) -> Int:
+        return self._tracker.reclaim_all()
+
+    def flush_returns(mut self) -> Int:
+        """Add all queued `RecvRingTracker` returns to `buf_ring` and advance tail."""
+        var returns = self._tracker.drain_ring_returns()
+        var n = len(returns)
+        if n == 0 or not self._br or not self._slab:
+            return 0
+        var br_mut = self._br.unsafe_value().unsafe_origin_cast[MutAnyOrigin]()
+        var slab_addr = Int(self._slab.unsafe_value())
+        for i in range(n):
+            var bid = returns[i]
+            var addr = OpaquePointer[MutAnyOrigin](
+                unsafe_from_address=slab_addr + Int(bid) * self._chunk_size
+            )
+            shim_buf_ring_add(
+                br_mut,
+                addr,
+                UInt32(self._chunk_size),
+                bid,
+                self._mask,
+                Int32(i),
+            )
+        shim_buf_ring_advance(br_mut, Int32(n))
+        return n
+
+    def chunk_bytes_raw(
+        self,
+        chunk: RecvChunk,
+    ) -> Span[UInt8, ImmutAnyOrigin]:
+        if not self._slab:
+            return Span[UInt8, ImmutAnyOrigin]()
+        var slot = Int(chunk.index)
+        if (
+            slot < 0
+            or slot >= self._entries
+            or chunk.offset < 0
+            or chunk.length <= 0
+            or chunk.offset >= self._chunk_size
+        ):
+            return Span[UInt8, ImmutAnyOrigin]()
+        var avail = self._chunk_size - chunk.offset
+        var length = chunk.length if chunk.length <= avail else avail
+        var addr = (
+            Int(self._slab.unsafe_value())
+            + slot * self._chunk_size
+            + chunk.offset
+        )
+        return Span[UInt8, ImmutAnyOrigin](
+            unsafe_ptr=Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr),
+            length=length,
+        )
+
+    @staticmethod
+    def _free_allocs(
+        br: Optional[OpaquePointer[MutUntrackedOrigin]],
+        slab: Optional[OpaquePointer[MutUntrackedOrigin]],
+    ):
+        if br:
+            shim_free_aligned(br.unsafe_value())
+        if slab:
+            shim_free_aligned(slab.unsafe_value())
+
+    def free_buffers(mut self):
+        Self._free_allocs(self._br, self._slab)
+        self._br = None
+        self._slab = None
+        self._tracker.free_pool()
+
+    def __deinit__(deinit self):
+        Self._free_allocs(self._br, self._slab)
+
+
 struct UringBackend(Backend, Movable):
     """Real Linux `io_uring` backend using `c/ioq_uring_shim.c` + `liburing-ffi`.
 
     Configures `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN |
     IORING_SETUP_CQSIZE` with `cq_entries = 4 * sq_entries` (default 256 / 1024),
-    registers `LeasePool` buffers via `io_uring_register_buffers`, and only
-    unregisters/unmaps on teardown after drain succeeds (`in_flight_count == 0`).
+    registers `LeasePool` buffers via `io_uring_register_buffers` and a
+    `ProvidedBufRing` via `io_uring_register_buf_ring`, and only unregisters/unmaps
+    on teardown after drain succeeds (`in_flight_count == 0`).
     """
 
     var _ring: Optional[OpaquePointer[MutUntrackedOrigin]]
@@ -75,6 +291,7 @@ struct UringBackend(Backend, Movable):
     var _cq_entries: UInt32
     var _ops: OpTable
     var _leases: LeasePool
+    var _buf_ring: ProvidedBufRing
 
     def __init__(
         out self,
@@ -84,6 +301,9 @@ struct UringBackend(Backend, Movable):
         op_capacity: Int = 256,
         num_leases: Int = 64,
         lease_size: Int = 4096,
+        num_recv_chunks: Int = 256,
+        recv_chunk_size: Int = 4096,
+        recv_bgid: UInt16 = 0,
     ) raises:
         if sq_entries == 0:
             raise Error("UringBackend sq_entries must be positive")
@@ -110,6 +330,9 @@ struct UringBackend(Backend, Movable):
         self._cq_entries = resolved_cq
         self._ops = OpTable(op_capacity)
         self._leases = LeasePool(num_leases, lease_size)
+        self._buf_ring = ProvidedBufRing(
+            entries=num_recv_chunks, chunk_size=recv_chunk_size, bgid=recv_bgid
+        )
 
         var iovecs = self._leases.build_iovecs()
         var reg_rc = uring_register_buffers(
@@ -131,6 +354,17 @@ struct UringBackend(Backend, Movable):
             )
         self._buffers_registered = True
 
+        try:
+            self._buf_ring.register(rptr)
+        except err:
+            _ = uring_unregister_buffers(rptr)
+            uring_queue_exit(rptr)
+            ring_free(raw.unsafe_value())
+            self._ring = None
+            self._initialized = False
+            self._buffers_registered = False
+            raise err^
+
     def sq_entries(self) -> UInt32:
         return self._sq_entries
 
@@ -139,6 +373,9 @@ struct UringBackend(Backend, Movable):
 
     def buffers_registered(self) -> Bool:
         return self._buffers_registered
+
+    def buf_ring_registered(self) -> Bool:
+        return self._buf_ring.is_registered()
 
     def ring_initialized(self) -> Bool:
         return self._initialized
@@ -203,8 +440,6 @@ struct UringBackend(Backend, Movable):
 
         var l_idx = lease.index
         var tok = self._ops.allocate(OpKind.WRITE_FIXED, lease^, UInt32(0), length)
-        var slot = self._ops.slot(Int(TokenCodec.decode_token(tok).index))
-        _ = slot
         var sqe = sqe_opt.unsafe_value()
         var buf_ptr = OpaquePointer[MutAnyOrigin](
             unsafe_from_address=Int(
@@ -266,6 +501,7 @@ struct UringBackend(Backend, Movable):
     def submit(mut self) raises -> Int:
         if not self._initialized:
             return 0
+        _ = self._buf_ring.flush_returns()
         var rc = uring_submit(self._ring_ptr())
         if rc < 0:
             raise Error("io_uring_submit failed with errno " + String(rc))
@@ -297,7 +533,11 @@ struct UringBackend(Backend, Movable):
                     ud, Int(res), Int(err), flags
                 )
                 if ev_opt:
-                    events.append(ev_opt.take())
+                    var ev = ev_opt.take()
+                    if (flags & F_BUFFER) != 0 and res >= 0:
+                        var bid = UInt16((flags >> 16) & 0xFFFF)
+                        self._buf_ring.on_kernel_deliver(bid, ev)
+                    events.append(ev^)
                     delivered += 1
         if n > 0:
             uring_cq_advance(self._ring_ptr(), n)
@@ -312,6 +552,8 @@ struct UringBackend(Backend, Movable):
         _ = timeout_ns
         if not self._initialized:
             return 0
+        _ = self._buf_ring.reclaim_untaken()
+        _ = self._buf_ring.flush_returns()
         var rc = uring_submit_and_get_events(self._ring_ptr())
         if rc < 0:
             raise Error(
@@ -319,6 +561,26 @@ struct UringBackend(Backend, Movable):
                 + String(rc)
             )
         return self.poll(events, max_events)
+
+    def reclaim_untaken(mut self) -> Int:
+        return self._buf_ring.reclaim_untaken()
+
+    def take_chunk(mut self, event: Event) raises -> RecvChunk:
+        return self._buf_ring.take_chunk(event)
+
+    def return_chunk(mut self, var chunk: RecvChunk):
+        self._buf_ring.return_chunk(chunk^)
+
+    def chunk_bytes_raw(
+        self,
+        chunk: RecvChunk,
+    ) -> Span[UInt8, ImmutAnyOrigin]:
+        return self._buf_ring.chunk_bytes_raw(chunk)
+
+    def reclaim_all_chunks(mut self) -> Int:
+        var n = self._buf_ring.reclaim_all()
+        _ = self._buf_ring.flush_returns()
+        return n
 
     def begin_shutdown(mut self):
         self._shutting_down = True
@@ -330,19 +592,24 @@ struct UringBackend(Backend, Movable):
         return self._ops.discard_all_completed()
 
     def free_pools(mut self):
-        """Only unregister buffers and unmap ring when drain has succeeded."""
+        """Only unregister buffers/buf_ring and unmap ring when drain has succeeded."""
         if self._ops.in_flight_count() != 0:
             return
+        if self._ring and self._initialized:
+            self._buf_ring.unregister(self._ring_ptr())
         Self._teardown_ring(
             self._ring,
             self._initialized,
             self._buffers_registered,
+            self._buf_ring.is_registered(),
+            self._buf_ring.bgid(),
             0,
         )
         self._ring = None
         self._initialized = False
         self._buffers_registered = False
         self._leases.free_pool()
+        self._buf_ring.free_buffers()
         self._pools_freed = True
 
     @staticmethod
@@ -350,6 +617,8 @@ struct UringBackend(Backend, Movable):
         ring: Optional[OpaquePointer[MutUntrackedOrigin]],
         initialized: Bool,
         buffers_registered: Bool,
+        buf_ring_registered: Bool,
+        bgid: UInt16,
         in_flight: Int,
     ):
         # Never unregister/unmap if operations are still in flight (deadline exceeded).
@@ -359,6 +628,8 @@ struct UringBackend(Backend, Movable):
             var raw = ring.unsafe_value()
             var rptr = raw.unsafe_origin_cast[MutAnyOrigin]()
             if initialized:
+                if buf_ring_registered:
+                    _ = shim_unregister_buf_ring(rptr, Int32(bgid))
                 if buffers_registered:
                     _ = uring_unregister_buffers(rptr)
                 uring_queue_exit(rptr)
@@ -369,6 +640,8 @@ struct UringBackend(Backend, Movable):
             self._ring,
             self._initialized,
             self._buffers_registered,
+            self._buf_ring.is_registered(),
+            self._buf_ring.bgid(),
             self._ops.in_flight_count(),
         )
 
@@ -377,5 +650,7 @@ struct UringBackend(Backend, Movable):
             self._ring,
             self._initialized,
             self._buffers_registered,
+            self._buf_ring.is_registered(),
+            self._buf_ring.bgid(),
             self._ops.in_flight_count(),
         )

@@ -156,6 +156,67 @@ void ioq_free_aligned(void *ptr) {
     free(ptr);
 }
 
+size_t ioq_buf_ring_bytes(unsigned entries) {
+    size_t raw = (size_t)entries * sizeof(struct io_uring_buf);
+    return raw < 4096u ? 4096u : raw;
+}
+
+void ioq_buf_ring_init(void *br) {
+    io_uring_buf_ring_init((struct io_uring_buf_ring *)br);
+}
+
+void ioq_buf_ring_add(
+    void *br,
+    void *addr,
+    unsigned int len,
+    unsigned short bid,
+    int mask,
+    int buf_offset
+) {
+    io_uring_buf_ring_add(
+        (struct io_uring_buf_ring *)br,
+        addr,
+        len,
+        bid,
+        mask,
+        buf_offset
+    );
+}
+
+void ioq_buf_ring_advance(void *br, int count) {
+    io_uring_buf_ring_advance((struct io_uring_buf_ring *)br, count);
+}
+
+uint16_t ioq_buf_ring_tail(const void *br) {
+    return ((const struct io_uring_buf_ring *)br)->tail;
+}
+
+int ioq_register_buf_ring(
+    void *ring,
+    void *br,
+    unsigned entries,
+    unsigned short bgid,
+    unsigned flags
+) {
+    if (!ring || !br || entries == 0) {
+        return -EINVAL;
+    }
+    struct io_uring_buf_reg reg;
+    memset(&reg, 0, sizeof(reg));
+    reg.ring_addr = (uint64_t)(uintptr_t)br;
+    reg.ring_entries = entries;
+    reg.bgid = bgid;
+    reg.flags = (uint16_t)flags;
+    return io_uring_register_buf_ring((struct io_uring *)ring, &reg, 0);
+}
+
+int ioq_unregister_buf_ring(void *ring, int bgid) {
+    if (!ring) {
+        return -EINVAL;
+    }
+    return io_uring_unregister_buf_ring((struct io_uring *)ring, bgid);
+}
+
 int ioq_open_rdonly(const char *path) {
     int fd = open(path, O_RDONLY);
     return fd < 0 ? -errno : fd;

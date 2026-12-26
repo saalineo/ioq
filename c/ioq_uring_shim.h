@@ -97,6 +97,28 @@ int ioq_layout_check(struct ioq_layout_info *out);
 void *ioq_alloc_aligned(size_t alignment, size_t size);
 void ioq_free_aligned(void *ptr);
 
+/* Provided buffer ring (IORING_REGISTER_PBUF_RING) helpers */
+size_t ioq_buf_ring_bytes(unsigned entries);
+void ioq_buf_ring_init(void *br);
+void ioq_buf_ring_add(
+    void *br,
+    void *addr,
+    unsigned int len,
+    unsigned short bid,
+    int mask,
+    int buf_offset
+);
+void ioq_buf_ring_advance(void *br, int count);
+uint16_t ioq_buf_ring_tail(const void *br);
+int ioq_register_buf_ring(
+    void *ring,
+    void *br,
+    unsigned entries,
+    unsigned short bgid,
+    unsigned flags
+);
+int ioq_unregister_buf_ring(void *ring, int bgid);
+
 int ioq_open_rdonly(const char *path);
 int ioq_open_rw_create_trunc(const char *path, int mode);
 ssize_t ioq_write_fd(int fd, const void *buf, size_t len);

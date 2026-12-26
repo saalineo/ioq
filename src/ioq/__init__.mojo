@@ -37,4 +37,8 @@ from src.ioq.shard import (
     TaskCallback,
     TickStats,
 )
-from src.ioq.uring_backend import UringBackend, format_ring_init_error
+from src.ioq.uring_backend import (
+    ProvidedBufRing,
+    UringBackend,
+    format_ring_init_error,
+)
