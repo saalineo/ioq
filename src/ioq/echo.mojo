@@ -1,7 +1,9 @@
-from std.memory import Pointer
+from std.ffi import c_size_t, external_call
+from std.memory import OpaquePointer, Pointer
 from src.ioq.errors import CANCELLED, NO_BUFS, OK
 from src.ioq.net import StreamDispatcher
 from src.ioq.op_table import F_BUFFER
+from src.ioq.token import TokenCodec
 from src.ioq.types import Event, Lease, OpKind, OpToken, RecvChunk
 from src.ioq.uring_backend import UringBackend
 from src.sys.liburing import (
@@ -22,6 +24,7 @@ struct EchoConn(Copyable, Movable):
     var error_seen: Bool
     var closing: Bool
     var closed: Bool
+    var in_dirty: Bool
     var close_token: Optional[OpToken]
 
     def __init__(out self):
@@ -31,6 +34,17 @@ struct EchoConn(Copyable, Movable):
         self.error_seen = False
         self.closing = False
         self.closed = False
+        self.in_dirty = False
+        self.close_token = None
+
+    def reset(mut self):
+        self.outbox.clear()
+        self.outbox_offset = 0
+        self.eof_received = False
+        self.error_seen = False
+        self.closing = False
+        self.closed = False
+        self.in_dirty = False
         self.close_token = None
 
     def remaining(self) -> Int:
@@ -47,6 +61,10 @@ struct EchoServer(Movable):
     var backend: UringBackend
     var disp: StreamDispatcher
     var conns: List[EchoConn]
+    var _events: List[Event]
+    var _dirty_conns: List[Int]
+    var _close_to_stream: List[Int]
+    var _close_to_gen: List[UInt32]
     var listener_fd: Int32
     var listener_idx: Int
     var port: Int32
@@ -97,6 +115,10 @@ struct EchoServer(Movable):
         self.backend = backend^
         self.disp = disp^
         self.conns = List[EchoConn]()
+        self._events = List[Event](capacity=256)
+        self._dirty_conns = List[Int]()
+        self._close_to_stream = List[Int]()
+        self._close_to_gen = List[UInt32]()
         self.listener_fd = lfd
         self.listener_idx = l_idx
         self.port = bound_port
@@ -128,9 +150,28 @@ struct EchoServer(Movable):
         src_ptr: Pointer[UInt8, ImmAnyOrigin],
         count: Int,
     ):
+        if count <= 0:
+            return
         var dst = self.backend.lease_bytes(lease)
-        for i in range(count):
-            dst[i] = src_ptr.unsafe_offset(i)[]
+        _ = external_call["memcpy", OpaquePointer[MutAnyOrigin]](
+            OpaquePointer[MutAnyOrigin](unsafe_from_address=Int(dst.unsafe_ptr())),
+            OpaquePointer[ImmAnyOrigin](unsafe_from_address=Int(src_ptr)),
+            c_size_t(count),
+        )
+
+    def _mark_dirty(mut self, stream_idx: Int):
+        if not self.conns[stream_idx].in_dirty:
+            self.conns[stream_idx].in_dirty = True
+            self._dirty_conns.append(stream_idx)
+
+    def _bind_close_token(mut self, token: OpToken, stream_idx: Int):
+        var idx = Int(TokenCodec.decode_index(token.raw))
+        var gen = TokenCodec.decode_generation(token.raw)
+        while len(self._close_to_stream) <= idx:
+            self._close_to_stream.append(-1)
+            self._close_to_gen.append(0)
+        self._close_to_stream[idx] = stream_idx
+        self._close_to_gen[idx] = gen
 
     def _append_outbox(
         mut self,
@@ -143,10 +184,15 @@ struct EchoServer(Movable):
             return
         var old_len = len(self.conns[stream_idx].outbox)
         self.conns[stream_idx].outbox.resize(old_len + count, UInt8(0))
-        for i in range(count):
-            self.conns[stream_idx].outbox[old_len + i] = src_ptr.unsafe_offset(
-                offset + i
-            )[]
+        var dst_ptr = self.conns[stream_idx].outbox.unsafe_ptr().unsafe_offset(old_len)
+        _ = external_call["memcpy", OpaquePointer[MutAnyOrigin]](
+            OpaquePointer[MutAnyOrigin](unsafe_from_address=Int(dst_ptr)),
+            OpaquePointer[ImmAnyOrigin](
+                unsafe_from_address=Int(src_ptr.unsafe_offset(offset))
+            ),
+            c_size_t(count),
+        )
+        self._mark_dirty(stream_idx)
 
     def _handle_recv_chunk(
         mut self,
@@ -213,6 +259,7 @@ struct EchoServer(Movable):
             self.conns[stream_idx].clear_outbox()
             return
         if not self.backend.has_capacity() or self.backend.available_leases() <= 0:
+            self._mark_dirty(stream_idx)
             return
         var lease = self.backend.acquire_lease_or_raise()
         var send_len = rem if rem <= lease.capacity else lease.capacity
@@ -228,6 +275,8 @@ struct EchoServer(Movable):
         self.conns[stream_idx].outbox_offset += send_len
         if self.conns[stream_idx].remaining() == 0:
             self.conns[stream_idx].clear_outbox()
+        else:
+            self._mark_dirty(stream_idx)
         _ = self.disp.send(
             stream_idx, self.backend, lease^, UInt32(send_len)
         )
@@ -255,34 +304,46 @@ struct EchoServer(Movable):
                 _ = self.backend.cancel(
                     self.disp.streams[stream_idx].recv_token.unsafe_value()
                 )
+            else:
+                self._mark_dirty(stream_idx)
             return
         if self.backend.has_capacity():
             var tok = self.backend.close(self.disp.streams[stream_idx].fd)
             self.conns[stream_idx].close_token = tok
+            self._bind_close_token(tok, stream_idx)
             self.conns[stream_idx].closing = True
             self.disp.streams[stream_idx].closed = True
+        else:
+            self._mark_dirty(stream_idx)
 
     def _find_stream_by_close_token(self, token: OpToken) -> Int:
-        for i in range(len(self.conns)):
-            if self.conns[i].close_token and (
-                self.conns[i].close_token.unsafe_value() == token
-            ):
-                return i
+        var idx = Int(TokenCodec.decode_index(token.raw))
+        if idx < 0 or idx >= len(self._close_to_stream):
+            return -1
+        if self._close_to_gen[idx] != TokenCodec.decode_generation(token.raw):
+            return -1
+        var s_idx = self._close_to_stream[idx]
+        if s_idx >= 0 and s_idx < len(self.conns) and self.conns[s_idx].close_token:
+            if self.conns[s_idx].close_token.unsafe_value() == token:
+                return s_idx
         return -1
 
     def step(mut self, timeout_ns: UInt64 = UInt64(10_000_000)) raises -> Int:
         """Run one `wait()` + event dispatch + flush cycle; returns events processed."""
-        var events = List[Event]()
-        var n = self.backend.wait(events, timeout_ns, 64)
+        self._events.clear()
+        var n = self.backend.wait(self._events, timeout_ns, 1024)
 
-        for i in range(len(events)):
-            var ev = events[i].copy()
+        for i in range(len(self._events)):
+            var ev = self._events[i].copy()
             if ev.op_kind == OpKind.ACCEPT:
                 var s_idx_opt = self.disp.on_event(self.backend, ev)
                 if s_idx_opt:
                     var s_idx = s_idx_opt.unsafe_value()
-                    while len(self.conns) <= s_idx:
-                        self.conns.append(EchoConn())
+                    if s_idx < len(self.conns):
+                        self.conns[s_idx].reset()
+                    else:
+                        while len(self.conns) <= s_idx:
+                            self.conns.append(EchoConn())
                     self.total_accepted += 1
                     _ = self.disp.start_recv(s_idx, self.backend)
                 elif (
@@ -328,17 +389,33 @@ struct EchoServer(Movable):
             elif ev.op_kind == OpKind.CLOSE:
                 var s_idx = self._find_stream_by_close_token(ev.token)
                 if s_idx >= 0:
+                    var c_idx = Int(TokenCodec.decode_index(ev.token.raw))
+                    if c_idx >= 0 and c_idx < len(self._close_to_stream):
+                        self._close_to_stream[c_idx] = -1
                     self.conns[s_idx].close_token = None
                     self.conns[s_idx].closing = False
                     self.conns[s_idx].closed = True
+                    self.conns[s_idx].clear_outbox()
+                    self.disp.release_stream(s_idx)
                     self.total_closed += 1
 
         _ = self.disp.rearm_paused(self.backend)
-        for s_idx in range(len(self.conns)):
-            if not self.conns[s_idx].closed and not self.conns[s_idx].closing:
-                if self.conns[s_idx].remaining() > 0:
-                    self._flush_outbox(s_idx)
-                self._maybe_finish_stream(s_idx)
+        var n_dirty = len(self._dirty_conns)
+        if n_dirty > 0:
+            for idx in range(n_dirty):
+                var s_idx = self._dirty_conns[idx]
+                self.conns[s_idx].in_dirty = False
+                if not self.conns[s_idx].closed and not self.conns[s_idx].closing:
+                    if self.conns[s_idx].remaining() > 0:
+                        self._flush_outbox(s_idx)
+                    self._maybe_finish_stream(s_idx)
+            if len(self._dirty_conns) == n_dirty:
+                self._dirty_conns.clear()
+            else:
+                var rem = len(self._dirty_conns) - n_dirty
+                for j in range(rem):
+                    self._dirty_conns[j] = self._dirty_conns[n_dirty + j]
+                self._dirty_conns.resize(rem, 0)
 
         return n
 

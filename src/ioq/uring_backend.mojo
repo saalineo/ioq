@@ -313,6 +313,7 @@ struct UringBackend(Backend, Movable):
     var _buf_ring: ProvidedBufRing
     var _cq_overflow_count: Int
     var _tracked_fds: List[Int32]
+    var _cqe_scratch: List[Optional[Pointer[IoUringCqe, MutUntrackedOrigin]]]
 
     def __init__(
         out self,
@@ -356,6 +357,9 @@ struct UringBackend(Backend, Movable):
         )
         self._cq_overflow_count = 0
         self._tracked_fds = List[Int32]()
+        self._cqe_scratch = List[
+            Optional[Pointer[IoUringCqe, MutUntrackedOrigin]]
+        ](length=64, fill=None)
 
         var iovecs = self._leases.build_iovecs()
         var reg_rc = uring_register_buffers(
@@ -686,18 +690,15 @@ struct UringBackend(Backend, Movable):
         if not self._initialized or max_events <= 0:
             return 0
         var cap = max_events if max_events <= 64 else 64
-        var cqes = List[Optional[Pointer[IoUringCqe, MutUntrackedOrigin]]](
-            length=cap, fill=None
-        )
         var n = uring_peek_batch_cqe(
             self._ring_ptr(),
-            cqes.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+            self._cqe_scratch.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
             UInt32(cap),
         )
         var delivered = 0
         for i in range(Int(n)):
-            if cqes[i]:
-                var cqe = cqes[i].unsafe_value()
+            if self._cqe_scratch[i]:
+                var cqe = self._cqe_scratch[i].unsafe_value()
                 var ud = uring_cqe_get_data64(
                     cqe.unsafe_mut_cast[False]().unsafe_origin_cast[ImmAnyOrigin]()
                 )
@@ -765,8 +766,14 @@ struct UringBackend(Backend, Movable):
         if rc < 0 and rc != _ERRNO_ETIME and rc != _ERRNO_EINTR:
             raise Error("UringBackend.wait failed with errno " + String(rc))
 
-        # 3. Drain up to 64 CQEs per batch via peek_batch + cq_advance.
-        var delivered = self.poll(events, max_events)
+        # 3. Drain up to max_events CQEs in batches of 64 via peek_batch + cq_advance.
+        var delivered = 0
+        while delivered < max_events:
+            var batch_cap = max_events - delivered
+            var got = self.poll(events, batch_cap)
+            delivered += got
+            if got == 0 or shim_cq_ready(rptr) == 0:
+                break
 
         # 4. Detect IORING_SQ_CQ_OVERFLOW and flush remaining CQEs so completions are not lost.
         if shim_cq_has_overflow(rptr):

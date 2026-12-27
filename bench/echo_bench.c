@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -119,7 +120,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    size_t lat_cap = 2000000;
+    size_t lat_cap = 8000000;
     size_t lat_count = 0;
     uint64_t *latencies = malloc(lat_cap * sizeof(uint64_t));
     if (!latencies) abort();
@@ -131,8 +132,12 @@ int main(int argc, char **argv) {
     uint64_t measured_reqs = 0;
     uint64_t measured_bytes = 0;
     uint64_t measure_start_actual_ns = 0;
+    struct rusage ru_start;
     bool measuring = (warmup_s <= 0.0);
-    if (measuring) measure_start_actual_ns = start_ns;
+    if (measuring) {
+        measure_start_actual_ns = start_ns;
+        getrusage(RUSAGE_SELF, &ru_start);
+    }
 
     struct epoll_event events[256];
 
@@ -142,6 +147,7 @@ int main(int argc, char **argv) {
         if (!measuring && t_now >= warmup_end_ns) {
             measuring = true;
             measure_start_actual_ns = t_now;
+            getrusage(RUSAGE_SELF, &ru_start);
         }
 
         int nfds = epoll_wait(epfd, events, 256, 10);
@@ -155,6 +161,7 @@ int main(int argc, char **argv) {
         if (!measuring && batch_now >= warmup_end_ns) {
             measuring = true;
             measure_start_actual_ns = batch_now;
+            getrusage(RUSAGE_SELF, &ru_start);
         }
 
         for (int e = 0; e < nfds; e++) {
@@ -222,8 +229,15 @@ int main(int argc, char **argv) {
         }
     }
 
+    struct rusage ru_end;
+    getrusage(RUSAGE_SELF, &ru_end);
     uint64_t total_ns = now_ns() - measure_start_actual_ns;
     double elapsed_s = (double)total_ns / 1e9;
+    double cli_usr_s = (double)(ru_end.ru_utime.tv_sec - ru_start.ru_utime.tv_sec)
+                     + (double)(ru_end.ru_utime.tv_usec - ru_start.ru_utime.tv_usec) / 1e6;
+    double cli_sys_s = (double)(ru_end.ru_stime.tv_sec - ru_start.ru_stime.tv_sec)
+                     + (double)(ru_end.ru_stime.tv_usec - ru_start.ru_stime.tv_usec) / 1e6;
+    double cli_cpu_pct = 100.0 * (cli_usr_s + cli_sys_s) / elapsed_s;
     double req_per_s = (double)measured_reqs / elapsed_s;
     double mb_per_s = ((double)measured_bytes / (1024.0 * 1024.0)) / elapsed_s;
 
@@ -235,9 +249,9 @@ int main(int argc, char **argv) {
         p999 = (double)latencies[(size_t)((lat_count - 1) * 0.999)] / 1000.0;
     }
 
-    printf("conns=%d size=%zu reqs=%llu elapsed=%.3fs thr=%.1f req/s bw=%.2f MB/s p50=%.2f us p99=%.2f us p99.9=%.2f us\n",
+    printf("conns=%d size=%zu reqs=%llu elapsed=%.3fs thr=%.1f req/s bw=%.2f MB/s p50=%.2f us p99=%.2f us p99.9=%.2f us cli_cpu=%.1f%% (usr=%.2fs sys=%.2fs)\n",
            num_conns, msg_size, (unsigned long long)measured_reqs, elapsed_s,
-           req_per_s, mb_per_s, p50, p99, p999);
+           req_per_s, mb_per_s, p50, p99, p999, cli_cpu_pct, cli_usr_s, cli_sys_s);
 
     for (int i = 0; i < num_conns; i++) {
         close(conns[i].fd);

@@ -1,4 +1,5 @@
 from src.ioq.errors import NO_BUFS, OK, WOULD_BLOCK, IoqError
+from src.ioq.token import TokenCodec
 from src.ioq.types import Backend, Event, Lease, OpKind, OpToken, RecvChunk
 
 
@@ -213,6 +214,9 @@ struct StreamDispatcher(Movable):
 
     var listeners: List[TcpListener]
     var streams: List[TcpStream]
+    var _free_streams: List[Int]
+    var _token_to_stream: List[Int]
+    var _token_to_gen: List[UInt32]
     var paused_recv: List[Int32]
     var paused_accept: List[Int32]
     var last_send_outcome: Optional[SendOutcome]
@@ -220,17 +224,73 @@ struct StreamDispatcher(Movable):
     def __init__(out self):
         self.listeners = List[TcpListener]()
         self.streams = List[TcpStream]()
+        self._free_streams = List[Int]()
+        self._token_to_stream = List[Int]()
+        self._token_to_gen = List[UInt32]()
         self.paused_recv = List[Int32]()
         self.paused_accept = List[Int32]()
         self.last_send_outcome = None
+
+    def _bind_token(mut self, token: OpToken, stream_idx: Int):
+        var idx = Int(TokenCodec.decode_index(token.raw))
+        var gen = TokenCodec.decode_generation(token.raw)
+        while len(self._token_to_stream) <= idx:
+            self._token_to_stream.append(-1)
+            self._token_to_gen.append(0)
+        self._token_to_stream[idx] = stream_idx
+        self._token_to_gen[idx] = gen
+
+    def _unbind_token(mut self, token: OpToken):
+        var idx = Int(TokenCodec.decode_index(token.raw))
+        if idx >= 0 and idx < len(self._token_to_stream):
+            if self._token_to_gen[idx] == TokenCodec.decode_generation(token.raw):
+                self._token_to_stream[idx] = -1
+
+    def _lookup_stream(self, token: OpToken) -> Int:
+        var idx = Int(TokenCodec.decode_index(token.raw))
+        if idx < 0 or idx >= len(self._token_to_stream):
+            return -1
+        var s_idx = self._token_to_stream[idx]
+        if s_idx < 0 or s_idx >= len(self.streams):
+            return -1
+        if self._token_to_gen[idx] != TokenCodec.decode_generation(token.raw):
+            return -1
+        return s_idx
+
+    def active_stream_count(self) -> Int:
+        return len(self.streams) - len(self._free_streams)
 
     def add_listener(mut self, fd: Int32) -> Int:
         self.listeners.append(TcpListener(fd))
         return len(self.listeners) - 1
 
-    def add_stream(mut self, fd: Int32) -> Int:
-        self.streams.append(TcpStream(fd))
+    def _alloc_stream(mut self, var stream: TcpStream) -> Int:
+        if len(self._free_streams) > 0:
+            var idx = self._free_streams.pop()
+            self.streams[idx] = stream^
+            return idx
+        self.streams.append(stream^)
         return len(self.streams) - 1
+
+    def add_stream(mut self, fd: Int32) -> Int:
+        return self._alloc_stream(TcpStream(fd))
+
+    def release_stream(mut self, stream_idx: Int):
+        """Mark stream closed, unbind any tokens, and return its slot to the free list."""
+        if stream_idx < 0 or stream_idx >= len(self.streams):
+            return
+        if self.streams[stream_idx].recv_token:
+            var rtok = self.streams[stream_idx].recv_token.unsafe_value()
+            self._unbind_token(rtok)
+            self.streams[stream_idx].recv_token = None
+        if self.streams[stream_idx].send_token:
+            var stok = self.streams[stream_idx].send_token.unsafe_value()
+            self._unbind_token(stok)
+            self.streams[stream_idx].send_token = None
+        self.streams[stream_idx].recv_active = False
+        self.streams[stream_idx].recv_paused = False
+        self.streams[stream_idx].closed = True
+        self._free_streams.append(stream_idx)
 
     def find_listener_by_token(self, token: OpToken) -> Int:
         for i in range(len(self.listeners)):
@@ -242,11 +302,16 @@ struct StreamDispatcher(Movable):
 
     def find_stream_by_fd(self, fd: Int32) -> Int:
         for i in range(len(self.streams)):
-            if self.streams[i].fd == fd:
+            if not self.streams[i].closed and self.streams[i].fd == fd:
                 return i
         return -1
 
     def find_stream_by_send_token(self, token: OpToken) -> Int:
+        var s_idx = self._lookup_stream(token)
+        if s_idx >= 0 and self.streams[s_idx].send_token and (
+            self.streams[s_idx].send_token.unsafe_value() == token
+        ):
+            return s_idx
         for i in range(len(self.streams)):
             if self.streams[i].send_token and (
                 self.streams[i].send_token.unsafe_value() == token
@@ -255,6 +320,11 @@ struct StreamDispatcher(Movable):
         return -1
 
     def find_stream_by_recv_token(self, token: OpToken) -> Int:
+        var s_idx = self._lookup_stream(token)
+        if s_idx >= 0 and self.streams[s_idx].recv_token and (
+            self.streams[s_idx].recv_token.unsafe_value() == token
+        ):
+            return s_idx
         for i in range(len(self.streams)):
             if self.streams[i].recv_token and (
                 self.streams[i].recv_token.unsafe_value() == token
@@ -293,7 +363,10 @@ struct StreamDispatcher(Movable):
         if stream_idx < 0 or stream_idx >= len(self.streams):
             raise Error("StreamDispatcher.start_recv: invalid stream_idx")
         var started = self.streams[stream_idx].start_recv(backend)
-        if not started and self.streams[stream_idx].recv_paused:
+        if started and self.streams[stream_idx].recv_token:
+            var tok = self.streams[stream_idx].recv_token.unsafe_value()
+            self._bind_token(tok, stream_idx)
+        elif not started and self.streams[stream_idx].recv_paused:
             Self._enqueue_unique(self.paused_recv, self.streams[stream_idx].fd)
         return started
 
@@ -310,9 +383,11 @@ struct StreamDispatcher(Movable):
         if stream_idx < 0 or stream_idx >= len(self.streams):
             backend.release_lease(lease^)
             raise Error("StreamDispatcher.send: invalid stream_idx")
-        return self.streams[stream_idx].start_send(
+        var tok = self.streams[stream_idx].start_send(
             backend, lease^, length, offset
         )
+        self._bind_token(tok, stream_idx)
+        return tok
 
     def on_event[
         B: Backend
@@ -331,8 +406,7 @@ struct StreamDispatcher(Movable):
                     self.paused_accept, self.listeners[l_idx].fd
                 )
             if accepted:
-                self.streams.append(accepted.take())
-                return len(self.streams) - 1
+                return self._alloc_stream(accepted.take())
             return None
 
         if event.op_kind == OpKind.RECV_MULTISHOT:
@@ -341,6 +415,8 @@ struct StreamDispatcher(Movable):
                 return None
             if self.streams[s_idx].on_recv_event(event):
                 Self._enqueue_unique(self.paused_recv, self.streams[s_idx].fd)
+            if event.final:
+                self._unbind_token(event.token)
             return None
 
         if event.op_kind == OpKind.SEND or event.op_kind == OpKind.SEND_ZC:
@@ -349,50 +425,62 @@ struct StreamDispatcher(Movable):
             var s_idx = self.find_stream_by_send_token(event.token)
             if s_idx < 0:
                 return None
-            self.last_send_outcome = self.streams[s_idx].on_send_completion(
+            self._unbind_token(event.token)
+            var outcome = self.streams[s_idx].on_send_completion(
                 backend, event
             )
+            if outcome.resubmitted and self.streams[s_idx].send_token:
+                var next_tok = self.streams[s_idx].send_token.unsafe_value()
+                self._bind_token(next_tok, s_idx)
+            self.last_send_outcome = outcome^
             return None
 
         return None
 
     def rearm_paused[B: Backend](mut self, mut backend: B) raises -> Int:
         """Re-arm paused `receive_stream` and `accept` operations while backend has capacity."""
+        if len(self.paused_recv) == 0 and len(self.paused_accept) == 0:
+            return 0
         var rearmed = 0
 
-        var remaining_recv = List[Int32]()
-        for i in range(len(self.paused_recv)):
-            var fd = self.paused_recv[i]
-            var s_idx = self.find_stream_by_fd(fd)
-            if s_idx < 0 or self.streams[s_idx].closed:
-                continue
-            if backend.has_capacity():
-                if self.streams[s_idx].start_recv(backend):
-                    rearmed += 1
-                elif self.streams[s_idx].recv_paused:
+        if len(self.paused_recv) > 0:
+            var remaining_recv = List[Int32]()
+            for i in range(len(self.paused_recv)):
+                var fd = self.paused_recv[i]
+                var s_idx = self.find_stream_by_fd(fd)
+                if s_idx < 0 or self.streams[s_idx].closed:
+                    continue
+                if backend.has_capacity():
+                    if self.streams[s_idx].start_recv(backend):
+                        if self.streams[s_idx].recv_token:
+                            var tok = self.streams[s_idx].recv_token.unsafe_value()
+                            self._bind_token(tok, s_idx)
+                        rearmed += 1
+                    elif self.streams[s_idx].recv_paused:
+                        remaining_recv.append(fd)
+                else:
                     remaining_recv.append(fd)
-            else:
-                remaining_recv.append(fd)
-        self.paused_recv = remaining_recv^
+            self.paused_recv = remaining_recv^
 
-        var remaining_accept = List[Int32]()
-        for i in range(len(self.paused_accept)):
-            var fd = self.paused_accept[i]
-            var l_idx = -1
-            for j in range(len(self.listeners)):
-                if self.listeners[j].fd == fd:
-                    l_idx = j
-                    break
-            if l_idx < 0 or self.listeners[l_idx].closed:
-                continue
-            if backend.has_capacity():
-                if self.listeners[l_idx].resume_if_ready(backend):
-                    rearmed += 1
-                elif self.listeners[l_idx].accept_paused:
+        if len(self.paused_accept) > 0:
+            var remaining_accept = List[Int32]()
+            for i in range(len(self.paused_accept)):
+                var fd = self.paused_accept[i]
+                var l_idx = -1
+                for j in range(len(self.listeners)):
+                    if self.listeners[j].fd == fd:
+                        l_idx = j
+                        break
+                if l_idx < 0 or self.listeners[l_idx].closed:
+                    continue
+                if backend.has_capacity():
+                    if self.listeners[l_idx].resume_if_ready(backend):
+                        rearmed += 1
+                    elif self.listeners[l_idx].accept_paused:
+                        remaining_accept.append(fd)
+                else:
                     remaining_accept.append(fd)
-            else:
-                remaining_accept.append(fd)
-        self.paused_accept = remaining_accept^
+            self.paused_accept = remaining_accept^
 
         return rearmed
 
