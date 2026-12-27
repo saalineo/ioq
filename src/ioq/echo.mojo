@@ -1,0 +1,364 @@
+from std.memory import Pointer
+from src.ioq.errors import CANCELLED, NO_BUFS, OK
+from src.ioq.net import StreamDispatcher
+from src.ioq.op_table import F_BUFFER
+from src.ioq.types import Event, Lease, OpKind, OpToken, RecvChunk
+from src.ioq.uring_backend import UringBackend
+from src.sys.liburing import (
+    shim_close_fd,
+    shim_install_sigint_handler,
+    shim_reset_sigint,
+    shim_sigint_received,
+    shim_tcp_listen,
+)
+
+
+struct EchoConn(Copyable, Movable):
+    """Per-connection state for `EchoServer`."""
+
+    var outbox: List[UInt8]
+    var outbox_offset: Int
+    var eof_received: Bool
+    var error_seen: Bool
+    var closing: Bool
+    var closed: Bool
+    var close_token: Optional[OpToken]
+
+    def __init__(out self):
+        self.outbox = List[UInt8]()
+        self.outbox_offset = 0
+        self.eof_received = False
+        self.error_seen = False
+        self.closing = False
+        self.closed = False
+        self.close_token = None
+
+    def remaining(self) -> Int:
+        return len(self.outbox) - self.outbox_offset
+
+    def clear_outbox(mut self):
+        self.outbox.clear()
+        self.outbox_offset = 0
+
+
+struct EchoServer(Movable):
+    """Single-shard `io_uring` TCP echo server built on `UringBackend` + `StreamDispatcher`."""
+
+    var backend: UringBackend
+    var disp: StreamDispatcher
+    var conns: List[EchoConn]
+    var listener_fd: Int32
+    var listener_idx: Int
+    var port: Int32
+    var total_accepted: Int
+    var total_bytes_echoed: Int
+    var total_send_errors: Int
+    var total_cancelled: Int
+    var total_closed: Int
+
+    def __init__(
+        out self,
+        ip: String = "127.0.0.1",
+        port: UInt16 = 0,
+        backlog: Int32 = 256,
+        sq_entries: UInt32 = 512,
+        op_capacity: Int = 512,
+        num_leases: Int = 128,
+        lease_size: Int = 4096,
+        num_recv_chunks: Int = 512,
+        recv_chunk_size: Int = 4096,
+    ) raises:
+        var bound_port: Int32 = 0
+        var lfd = shim_tcp_listen(ip, port, backlog, bound_port)
+        if lfd < 0:
+            raise Error(
+                "EchoServer: ioq_tcp_listen failed with errno " + String(lfd)
+            )
+
+        var backend: UringBackend
+        try:
+            backend = UringBackend(
+                sq_entries=sq_entries,
+                op_capacity=op_capacity,
+                num_leases=num_leases,
+                lease_size=lease_size,
+                num_recv_chunks=num_recv_chunks,
+                recv_chunk_size=recv_chunk_size,
+            )
+        except err:
+            _ = shim_close_fd(lfd)
+            raise err^
+
+        backend.track_fd(lfd)
+        var disp = StreamDispatcher()
+        var l_idx = disp.add_listener(lfd)
+        _ = disp.start_accept(l_idx, backend)
+
+        self.backend = backend^
+        self.disp = disp^
+        self.conns = List[EchoConn]()
+        self.listener_fd = lfd
+        self.listener_idx = l_idx
+        self.port = bound_port
+        self.total_accepted = 0
+        self.total_bytes_echoed = 0
+        self.total_send_errors = 0
+        self.total_cancelled = 0
+        self.total_closed = 0
+
+    def active_connections(self) -> Int:
+        var count = 0
+        for i in range(len(self.conns)):
+            if not self.conns[i].closed:
+                count += 1
+        return count
+
+    def cancel_recv(mut self, stream_idx: Int) raises -> Bool:
+        """Initiate server-side `IORING_OP_ASYNC_CANCEL` on an active stream's recv."""
+        if stream_idx < 0 or stream_idx >= len(self.disp.streams):
+            return False
+        if not self.disp.streams[stream_idx].recv_token:
+            return False
+        var tok = self.disp.streams[stream_idx].recv_token.unsafe_value()
+        return self.backend.cancel(tok)
+
+    def _copy_to_lease(
+        mut self,
+        mut lease: Lease,
+        src_ptr: Pointer[UInt8, ImmAnyOrigin],
+        count: Int,
+    ):
+        var dst = self.backend.lease_bytes(lease)
+        for i in range(count):
+            dst[i] = src_ptr.unsafe_offset(i)[]
+
+    def _append_outbox(
+        mut self,
+        stream_idx: Int,
+        src_ptr: Pointer[UInt8, ImmAnyOrigin],
+        offset: Int,
+        count: Int,
+    ):
+        if count <= 0:
+            return
+        var old_len = len(self.conns[stream_idx].outbox)
+        self.conns[stream_idx].outbox.resize(old_len + count, UInt8(0))
+        for i in range(count):
+            self.conns[stream_idx].outbox[old_len + i] = src_ptr.unsafe_offset(
+                offset + i
+            )[]
+
+    def _handle_recv_chunk(
+        mut self,
+        stream_idx: Int,
+        var chunk: RecvChunk,
+    ) raises:
+        var src = self.backend.chunk_bytes_raw(chunk)
+        var n = len(src)
+        if n <= 0 or self.conns[stream_idx].error_seen or self.conns[stream_idx].closing:
+            _ = self.disp.return_chunk(self.backend, chunk^)
+            return
+
+        if (
+            not self.disp.streams[stream_idx].has_in_flight_send()
+            and self.conns[stream_idx].remaining() == 0
+            and self.backend.has_capacity()
+            and self.backend.available_leases() > 0
+        ):
+            var lease: Lease
+            try:
+                lease = self.backend.acquire_lease_or_raise()
+            except err:
+                self.backend.return_chunk(chunk^)
+                raise err^
+            var send_len = n if n <= lease.capacity else lease.capacity
+            self._copy_to_lease(
+                lease,
+                src.unsafe_ptr().unsafe_origin_cast[ImmAnyOrigin](),
+                send_len,
+            )
+            if n > send_len:
+                self._append_outbox(
+                    stream_idx,
+                    src.unsafe_ptr().unsafe_origin_cast[ImmAnyOrigin](),
+                    send_len,
+                    n - send_len,
+                )
+            self.backend.return_chunk(chunk^)
+            _ = self.disp.send(
+                stream_idx, self.backend, lease^, UInt32(send_len)
+            )
+            _ = self.disp.rearm_paused(self.backend)
+            return
+
+        self._append_outbox(
+            stream_idx,
+            src.unsafe_ptr().unsafe_origin_cast[ImmAnyOrigin](),
+            0,
+            n,
+        )
+        _ = self.disp.return_chunk(self.backend, chunk^)
+
+    def _flush_outbox(mut self, stream_idx: Int) raises:
+        if (
+            self.conns[stream_idx].closed
+            or self.conns[stream_idx].closing
+            or self.conns[stream_idx].error_seen
+        ):
+            return
+        if self.disp.streams[stream_idx].has_in_flight_send():
+            return
+        var rem = self.conns[stream_idx].remaining()
+        if rem <= 0:
+            self.conns[stream_idx].clear_outbox()
+            return
+        if not self.backend.has_capacity() or self.backend.available_leases() <= 0:
+            return
+        var lease = self.backend.acquire_lease_or_raise()
+        var send_len = rem if rem <= lease.capacity else lease.capacity
+        var off = self.conns[stream_idx].outbox_offset
+        var src_ptr = (
+            self.conns[stream_idx]
+            .outbox.unsafe_ptr()
+            .unsafe_offset(off)
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmAnyOrigin]()
+        )
+        self._copy_to_lease(lease, src_ptr, send_len)
+        self.conns[stream_idx].outbox_offset += send_len
+        if self.conns[stream_idx].remaining() == 0:
+            self.conns[stream_idx].clear_outbox()
+        _ = self.disp.send(
+            stream_idx, self.backend, lease^, UInt32(send_len)
+        )
+
+    def _maybe_finish_stream(mut self, stream_idx: Int) raises:
+        if self.conns[stream_idx].closed or self.conns[stream_idx].closing:
+            return
+        if (
+            not self.conns[stream_idx].eof_received
+            and not self.conns[stream_idx].error_seen
+        ):
+            return
+        if self.disp.streams[stream_idx].has_in_flight_send():
+            return
+        if (
+            not self.conns[stream_idx].error_seen
+            and self.conns[stream_idx].remaining() > 0
+        ):
+            return
+        if self.disp.streams[stream_idx].recv_active:
+            if (
+                self.disp.streams[stream_idx].recv_token
+                and self.backend.has_capacity()
+            ):
+                _ = self.backend.cancel(
+                    self.disp.streams[stream_idx].recv_token.unsafe_value()
+                )
+            return
+        if self.backend.has_capacity():
+            var tok = self.backend.close(self.disp.streams[stream_idx].fd)
+            self.conns[stream_idx].close_token = tok
+            self.conns[stream_idx].closing = True
+            self.disp.streams[stream_idx].closed = True
+
+    def _find_stream_by_close_token(self, token: OpToken) -> Int:
+        for i in range(len(self.conns)):
+            if self.conns[i].close_token and (
+                self.conns[i].close_token.unsafe_value() == token
+            ):
+                return i
+        return -1
+
+    def step(mut self, timeout_ns: UInt64 = UInt64(10_000_000)) raises -> Int:
+        """Run one `wait()` + event dispatch + flush cycle; returns events processed."""
+        var events = List[Event]()
+        var n = self.backend.wait(events, timeout_ns, 64)
+
+        for i in range(len(events)):
+            var ev = events[i].copy()
+            if ev.op_kind == OpKind.ACCEPT:
+                var s_idx_opt = self.disp.on_event(self.backend, ev)
+                if s_idx_opt:
+                    var s_idx = s_idx_opt.unsafe_value()
+                    while len(self.conns) <= s_idx:
+                        self.conns.append(EchoConn())
+                    self.total_accepted += 1
+                    _ = self.disp.start_recv(s_idx, self.backend)
+                elif (
+                    self.disp.listeners[self.listener_idx].accept_paused
+                    and self.backend.has_capacity()
+                ):
+                    _ = self.disp.rearm_paused(self.backend)
+            elif ev.op_kind == OpKind.RECV_MULTISHOT:
+                var s_idx = self.disp.find_stream_by_recv_token(ev.token)
+                if s_idx < 0:
+                    continue
+                if (ev.flags & F_BUFFER) != 0 and ev.res > 0:
+                    var chunk = self.backend.take_chunk(ev)
+                    self._handle_recv_chunk(s_idx, chunk^)
+                _ = self.disp.on_event(self.backend, ev)
+                if ev.final:
+                    var err = ev.error()
+                    if err == NO_BUFS:
+                        continue
+                    if err == CANCELLED:
+                        self.total_cancelled += 1
+                    elif ev.res < 0:
+                        self.conns[s_idx].error_seen = True
+                    self.conns[s_idx].eof_received = True
+                    self._maybe_finish_stream(s_idx)
+            elif ev.op_kind == OpKind.SEND or ev.op_kind == OpKind.SEND_ZC:
+                if not ev.final:
+                    continue
+                var s_idx = self.disp.find_stream_by_send_token(ev.token)
+                _ = self.disp.on_event(self.backend, ev)
+                if s_idx >= 0 and self.disp.last_send_outcome:
+                    var outcome = self.disp.last_send_outcome.unsafe_value().copy()
+                    if outcome.completed:
+                        if outcome.error != OK:
+                            self.total_send_errors += 1
+                            self.conns[s_idx].clear_outbox()
+                            self.conns[s_idx].error_seen = True
+                            self._maybe_finish_stream(s_idx)
+                        else:
+                            self.total_bytes_echoed += outcome.total_sent
+                            self._flush_outbox(s_idx)
+                            self._maybe_finish_stream(s_idx)
+            elif ev.op_kind == OpKind.CLOSE:
+                var s_idx = self._find_stream_by_close_token(ev.token)
+                if s_idx >= 0:
+                    self.conns[s_idx].close_token = None
+                    self.conns[s_idx].closing = False
+                    self.conns[s_idx].closed = True
+                    self.total_closed += 1
+
+        _ = self.disp.rearm_paused(self.backend)
+        for s_idx in range(len(self.conns)):
+            if not self.conns[s_idx].closed and not self.conns[s_idx].closing:
+                if self.conns[s_idx].remaining() > 0:
+                    self._flush_outbox(s_idx)
+                self._maybe_finish_stream(s_idx)
+
+        return n
+
+    def shutdown(
+        mut self, timeout_ns: UInt64 = UInt64(1_000_000_000)
+    ) raises -> Bool:
+        """Execute clean `UringBackend.shutdown()` cancelling all ops and freeing pools."""
+        return self.backend.shutdown(timeout_ns)
+
+    def run_until_sigint(
+        mut self, wait_timeout_ns: UInt64 = UInt64(50_000_000)
+    ) raises -> Bool:
+        """Run the echo loop until `SIGINT`, then perform clean shutdown."""
+        shim_reset_sigint()
+        var sig_rc = shim_install_sigint_handler()
+        if sig_rc < 0:
+            raise Error(
+                "EchoServer: failed to install SIGINT handler: "
+                + String(sig_rc)
+            )
+        while not shim_sigint_received():
+            _ = self.step(wait_timeout_ns)
+        return self.shutdown()

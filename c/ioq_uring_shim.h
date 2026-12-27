@@ -144,6 +144,23 @@ int ioq_close_fd(int fd);
 int ioq_unlink_path(const char *path);
 const char *ioq_strerror_neg(int neg_errno);
 
+/* TCP socket & SIGINT helpers */
+int ioq_tcp_listen(const char *ip, uint16_t port, int backlog, int *out_port);
+int ioq_tcp_connect(const char *ip, uint16_t port, int nonblock);
+int ioq_tcp_set_nodelay(int fd, int enable);
+int ioq_tcp_set_linger_rst(int fd);
+int ioq_fd_set_sndbuf(int fd, int size);
+int ioq_fd_set_rcvbuf(int fd, int size);
+ssize_t ioq_fd_send(int fd, const void *buf, size_t len, int flags);
+ssize_t ioq_fd_recv(int fd, void *buf, size_t len, int flags);
+int ioq_fd_shutdown_wr(int fd);
+int ioq_install_sigint_handler(void);
+int ioq_sigint_received(void);
+void ioq_reset_sigint(void);
+int ioq_send_sigint_self(void);
+int ioq_poll_rw(int fd, int events, int timeout_ms);
+void ioq_sleep_ms(int ms);
+
 #ifdef __cplusplus
 }
 #endif

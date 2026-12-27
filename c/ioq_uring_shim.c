@@ -2,12 +2,18 @@
 
 #include "ioq_uring_shim.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <liburing.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
@@ -329,4 +335,177 @@ int ioq_unlink_path(const char *path) {
 const char *ioq_strerror_neg(int neg_errno) {
     int err = neg_errno < 0 ? -neg_errno : neg_errno;
     return strerror(err);
+}
+
+static volatile sig_atomic_t g_sigint_received = 0;
+
+static void ioq_sigint_handler(int signo) {
+    (void)signo;
+    g_sigint_received = 1;
+}
+
+int ioq_install_sigint_handler(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = ioq_sigint_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    if (sigaction(SIGINT, &sa, NULL) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+int ioq_sigint_received(void) {
+    return g_sigint_received != 0 ? 1 : 0;
+}
+
+void ioq_reset_sigint(void) {
+    g_sigint_received = 0;
+}
+
+int ioq_send_sigint_self(void) {
+    return kill(getpid(), SIGINT) < 0 ? -errno : 0;
+}
+
+int ioq_tcp_listen(const char *ip, uint16_t port, int backlog, int *out_port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -errno;
+    }
+
+    int opt = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
+        int err = -errno;
+        close(fd);
+        return err;
+    }
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (!ip || ip[0] == '\0') {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else {
+        if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
+            close(fd);
+            return -EINVAL;
+        }
+    }
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        int err = -errno;
+        close(fd);
+        return err;
+    }
+
+    if (listen(fd, backlog > 0 ? backlog : 128) < 0) {
+        int err = -errno;
+        close(fd);
+        return err;
+    }
+
+    if (out_port) {
+        struct sockaddr_in bound;
+        socklen_t len = sizeof(bound);
+        if (getsockname(fd, (struct sockaddr *)&bound, &len) == 0) {
+            *out_port = (int)ntohs(bound.sin_port);
+        } else {
+            *out_port = (int)port;
+        }
+    }
+    return fd;
+}
+
+int ioq_tcp_connect(const char *ip, uint16_t port, int nonblock) {
+    int type = SOCK_STREAM | SOCK_CLOEXEC | (nonblock ? SOCK_NONBLOCK : 0);
+    int fd = socket(AF_INET, type, 0);
+    if (fd < 0) {
+        return -errno;
+    }
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, ip ? ip : "127.0.0.1", &addr.sin_addr) != 1) {
+        close(fd);
+        return -EINVAL;
+    }
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        if (!(nonblock && errno == EINPROGRESS)) {
+            int err = -errno;
+            close(fd);
+            return err;
+        }
+    }
+    return fd;
+}
+
+int ioq_tcp_set_nodelay(int fd, int enable) {
+    return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable)) < 0
+        ? -errno
+        : 0;
+}
+
+int ioq_tcp_set_linger_rst(int fd) {
+    struct linger l;
+    l.l_onoff = 1;
+    l.l_linger = 0;
+    return setsockopt(fd, SOL_SOCKET, SO_LINGER, &l, sizeof(l)) < 0
+        ? -errno
+        : 0;
+}
+
+int ioq_fd_set_sndbuf(int fd, int size) {
+    return setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) < 0
+        ? -errno
+        : 0;
+}
+
+int ioq_fd_set_rcvbuf(int fd, int size) {
+    return setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)) < 0
+        ? -errno
+        : 0;
+}
+
+ssize_t ioq_fd_send(int fd, const void *buf, size_t len, int flags) {
+    ssize_t n = send(fd, buf, len, flags | MSG_NOSIGNAL);
+    return n < 0 ? -errno : n;
+}
+
+ssize_t ioq_fd_recv(int fd, void *buf, size_t len, int flags) {
+    ssize_t n = recv(fd, buf, len, flags);
+    return n < 0 ? -errno : n;
+}
+
+int ioq_fd_shutdown_wr(int fd) {
+    return shutdown(fd, SHUT_WR) < 0 ? -errno : 0;
+}
+
+int ioq_poll_rw(int fd, int events, int timeout_ms) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = 0;
+    if (events & 1) pfd.events |= POLLIN;
+    if (events & 2) pfd.events |= POLLOUT;
+    pfd.revents = 0;
+    int rc = poll(&pfd, 1, timeout_ms);
+    if (rc < 0) return -errno;
+    if (rc == 0) return 0;
+    int out = 0;
+    if (pfd.revents & POLLIN) out |= 1;
+    if (pfd.revents & POLLOUT) out |= 2;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) out |= 4;
+    return out;
+}
+
+void ioq_sleep_ms(int ms) {
+    if (ms <= 0) return;
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
 }

@@ -823,3 +823,104 @@ def shim_cq_has_overflow(ring: OpaquePointer[MutAnyOrigin]) -> Bool:
 
 def shim_cq_ready(ring: OpaquePointer[MutAnyOrigin]) -> UInt32:
     return external_call["ioq_cq_ready", c_uint](ring)
+
+
+def shim_tcp_listen(
+    ip: String,
+    port: UInt16,
+    backlog: Int32,
+    mut out_port: Int32,
+) -> Int32:
+    var s_z = ip + "\0"
+    var rc = external_call["ioq_tcp_listen", c_int](
+        s_z.as_bytes().unsafe_ptr(), port, c_int(backlog), Pointer(to=out_port)
+    )
+    _ = s_z^
+    return rc
+
+
+def shim_tcp_connect(
+    ip: String,
+    port: UInt16,
+    nonblock: Bool = False,
+) -> Int32:
+    var s_z = ip + "\0"
+    var rc = external_call["ioq_tcp_connect", c_int](
+        s_z.as_bytes().unsafe_ptr(), port, c_int(1 if nonblock else 0)
+    )
+    _ = s_z^
+    return rc
+
+
+def shim_tcp_set_nodelay(fd: Int32, enable: Bool = True) -> Int32:
+    return external_call["ioq_tcp_set_nodelay", c_int](
+        c_int(fd), c_int(1 if enable else 0)
+    )
+
+
+def shim_tcp_set_linger_rst(fd: Int32) -> Int32:
+    return external_call["ioq_tcp_set_linger_rst", c_int](c_int(fd))
+
+
+def shim_fd_set_sndbuf(fd: Int32, size: Int32) -> Int32:
+    return external_call["ioq_fd_set_sndbuf", c_int](c_int(fd), c_int(size))
+
+
+def shim_fd_set_rcvbuf(fd: Int32, size: Int32) -> Int32:
+    return external_call["ioq_fd_set_rcvbuf", c_int](c_int(fd), c_int(size))
+
+
+def shim_fd_send(
+    fd: Int32,
+    buf: OpaquePointer[ImmAnyOrigin],
+    length: Int,
+    flags: Int32 = 0,
+) -> Int:
+    return Int(
+        external_call["ioq_fd_send", c_ssize_t](
+            c_int(fd), buf, c_size_t(length), c_int(flags)
+        )
+    )
+
+
+def shim_fd_recv(
+    fd: Int32,
+    buf: OpaquePointer[MutAnyOrigin],
+    length: Int,
+    flags: Int32 = 0,
+) -> Int:
+    return Int(
+        external_call["ioq_fd_recv", c_ssize_t](
+            c_int(fd), buf, c_size_t(length), c_int(flags)
+        )
+    )
+
+
+def shim_fd_shutdown_wr(fd: Int32) -> Int32:
+    return external_call["ioq_fd_shutdown_wr", c_int](c_int(fd))
+
+
+def shim_install_sigint_handler() -> Int32:
+    return external_call["ioq_install_sigint_handler", c_int]()
+
+
+def shim_sigint_received() -> Bool:
+    return external_call["ioq_sigint_received", c_int]() != 0
+
+
+def shim_reset_sigint():
+    external_call["ioq_reset_sigint", NoneType]()
+
+
+def shim_send_sigint_self() -> Int32:
+    return external_call["ioq_send_sigint_self", c_int]()
+
+
+def shim_poll_rw(fd: Int32, events: Int32, timeout_ms: Int32) -> Int32:
+    return external_call["ioq_poll_rw", c_int](
+        c_int(fd), c_int(events), c_int(timeout_ms)
+    )
+
+
+def shim_sleep_ms(ms: Int32):
+    external_call["ioq_sleep_ms", NoneType](c_int(ms))

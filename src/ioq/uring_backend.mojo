@@ -412,8 +412,26 @@ struct UringBackend(Backend, Movable):
     def has_capacity(self) -> Bool:
         return self._ops.has_capacity()
 
+    def available_leases(self) -> Int:
+        return self._leases.available()
+
     def acquire_lease(mut self) -> Optional[Lease]:
         return self._leases.acquire()
+
+    def acquire_lease_or_raise(mut self) raises -> Lease:
+        return self._leases.acquire_or_raise()
+
+    def lease_bytes(
+        mut self,
+        mut lease: Lease,
+    ) -> Span[UInt8, origin_of(self, lease)]:
+        var inner = self._leases.lease_bytes(lease)
+        return Span[UInt8, origin_of(self, lease)](
+            unsafe_ptr=inner.unsafe_ptr().unsafe_origin_cast[
+                origin_of(self, lease)
+            ](),
+            length=len(inner),
+        )
 
     def release_lease(mut self, var lease: Lease):
         self._leases.release(lease^)
@@ -774,6 +792,18 @@ struct UringBackend(Backend, Movable):
 
     def return_chunk(mut self, var chunk: RecvChunk):
         self._buf_ring.return_chunk(chunk^)
+
+    def chunk_bytes(
+        self,
+        chunk: RecvChunk,
+    ) -> Span[UInt8, origin_of(self, chunk)]:
+        var inner = self._buf_ring.chunk_bytes_raw(chunk)
+        return Span[UInt8, origin_of(self, chunk)](
+            unsafe_ptr=inner.unsafe_ptr().unsafe_origin_cast[
+                origin_of(self, chunk)
+            ](),
+            length=len(inner),
+        )
 
     def chunk_bytes_raw(
         self,
