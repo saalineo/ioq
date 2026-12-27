@@ -73,6 +73,7 @@ struct EchoServer(Movable):
     var total_send_errors: Int
     var total_cancelled: Int
     var total_closed: Int
+    var _min_free_chunks: Int
 
     def __init__(
         out self,
@@ -127,6 +128,7 @@ struct EchoServer(Movable):
         self.total_send_errors = 0
         self.total_cancelled = 0
         self.total_closed = 0
+        self._min_free_chunks = num_recv_chunks // 4
 
     def active_connections(self) -> Int:
         var count = 0
@@ -209,33 +211,40 @@ struct EchoServer(Movable):
             not self.disp.streams[stream_idx].has_in_flight_send()
             and self.conns[stream_idx].remaining() == 0
             and self.backend.has_capacity()
-            and self.backend.available_leases() > 0
         ):
-            var lease: Lease
-            try:
-                lease = self.backend.acquire_lease_or_raise()
-            except err:
-                self.backend.return_chunk(chunk^)
-                raise err^
-            var send_len = n if n <= lease.capacity else lease.capacity
-            self._copy_to_lease(
-                lease,
-                src.unsafe_ptr().unsafe_origin_cast[ImmAnyOrigin](),
-                send_len,
-            )
-            if n > send_len:
-                self._append_outbox(
-                    stream_idx,
+            if self.backend.available_recv_chunks() > self._min_free_chunks:
+                var off = UInt32(chunk.offset)
+                _ = self.disp.send_chunk(
+                    stream_idx, self.backend, chunk^, UInt32(n), off
+                )
+                _ = self.disp.rearm_paused(self.backend)
+                return
+            if self.backend.available_leases() > 0:
+                var lease: Lease
+                try:
+                    lease = self.backend.acquire_lease_or_raise()
+                except err:
+                    self.backend.return_chunk(chunk^)
+                    raise err^
+                var send_len = n if n <= lease.capacity else lease.capacity
+                self._copy_to_lease(
+                    lease,
                     src.unsafe_ptr().unsafe_origin_cast[ImmAnyOrigin](),
                     send_len,
-                    n - send_len,
                 )
-            self.backend.return_chunk(chunk^)
-            _ = self.disp.send(
-                stream_idx, self.backend, lease^, UInt32(send_len)
-            )
-            _ = self.disp.rearm_paused(self.backend)
-            return
+                if n > send_len:
+                    self._append_outbox(
+                        stream_idx,
+                        src.unsafe_ptr().unsafe_origin_cast[ImmAnyOrigin](),
+                        send_len,
+                        n - send_len,
+                    )
+                self.backend.return_chunk(chunk^)
+                _ = self.disp.send(
+                    stream_idx, self.backend, lease^, UInt32(send_len)
+                )
+                _ = self.disp.rearm_paused(self.backend)
+                return
 
         self._append_outbox(
             stream_idx,

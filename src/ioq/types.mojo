@@ -225,6 +225,23 @@ trait Backend:
         _ = offset
         return self.send(socket, lease^, length)
 
+    def send_chunk(
+        mut self,
+        socket: Int32,
+        var chunk: RecvChunk,
+        length: UInt32,
+        offset: UInt32 = 0,
+    ) raises -> OpToken:
+        """Submit SEND taking linear ownership of a `RecvChunk`."""
+        _ = length
+        _ = offset
+        self.return_chunk(chunk^)
+        raise Error("Backend.send_chunk not implemented")
+
+    def take_sent_chunk(mut self, token: OpToken) raises -> RecvChunk:
+        """Reclaim the `RecvChunk` from a completed `send_chunk` operation."""
+        raise Error("Backend.take_sent_chunk not implemented")
+
     def read(
         mut self,
         fd: Int32,

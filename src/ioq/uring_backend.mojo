@@ -419,6 +419,12 @@ struct UringBackend(Backend, Movable):
     def available_leases(self) -> Int:
         return self._leases.available()
 
+    def available_recv_chunks(self) -> Int:
+        return self._buf_ring._tracker.idle_count()
+
+    def recv_chunk_capacity(self) -> Int:
+        return self._buf_ring.entries()
+
     def acquire_lease(mut self) -> Optional[Lease]:
         return self._leases.acquire()
 
@@ -586,6 +592,54 @@ struct UringBackend(Backend, Movable):
         )
         uring_sqe_set_data64(sqe, tok.raw)
         return tok
+
+    def send_chunk(
+        mut self,
+        socket: Int32,
+        var chunk: RecvChunk,
+        length: UInt32,
+        offset: UInt32 = 0,
+    ) raises -> OpToken:
+        """Submit `IORING_OP_SEND` directly from a `RecvChunk` taking linear ownership."""
+        if self._shutting_down:
+            self._buf_ring.return_chunk(chunk^)
+            raise Error("UringBackend is shutting down: send_chunk rejected")
+        if not self._ops.has_capacity():
+            self._buf_ring.return_chunk(chunk^)
+            raise Error("UringBackend OpTable capacity exhausted")
+        if Int(offset) + Int(length) > self._buf_ring.chunk_size():
+            self._buf_ring.return_chunk(chunk^)
+            raise Error(
+                "UringBackend.send_chunk: offset + length exceeds chunk_size"
+            )
+        var sqe: Pointer[IoUringSqe, MutAnyOrigin]
+        try:
+            sqe = self.get_sqe_or_submit()
+        except err:
+            self._buf_ring.return_chunk(chunk^)
+            raise err^
+
+        var c_idx = chunk.index
+        var tok = self._ops.allocate(OpKind.SEND, chunk^, offset, length)
+        var slab_addr = Int(self._buf_ring._slab.unsafe_value())
+        var buf_ptr = OpaquePointer[ImmAnyOrigin](
+            unsafe_from_address=slab_addr
+            + Int(c_idx) * self._buf_ring.chunk_size()
+            + Int(offset)
+        )
+        shim_prep_send(
+            sqe,
+            socket,
+            buf_ptr,
+            length,
+            shim_msg_nosignal(),
+        )
+        uring_sqe_set_data64(sqe, tok.raw)
+        return tok
+
+    def take_sent_chunk(mut self, token: OpToken) raises -> RecvChunk:
+        """Reclaim the `RecvChunk` from a completed `send_chunk` operation."""
+        return self._ops.take_chunk(token)
 
     def cancel(mut self, token: OpToken) raises -> Bool:
         """Request cancellation via `io_uring_prep_cancel64` with `CANCEL` user_data."""

@@ -5,6 +5,7 @@ from src.ioq import (
     Event,
     OpKind,
     OpToken,
+    RecvBufState,
     SimBackend,
     StreamDispatcher,
     TokenCodec,
@@ -588,6 +589,219 @@ def test_9_shutdown_under_load() raises:
     print("[PASS] C9: Shutdown under load completed cleanly with 0 in-flight ops")
 
 
+def test_10_partial_send_from_chunk() raises:
+    """Partial send from a RecvChunk advances offset, resubmits, and returns chunk once."""
+    var sim = SimBackend(
+        capacity=8,
+        num_leases=4,
+        lease_size=256,
+        num_recv_chunks=4,
+        recv_chunk_size=256,
+        seed=10,
+    )
+    var disp = StreamDispatcher()
+    var s0 = disp.add_stream(100)
+    var rtok = sim.receive_stream(100)
+    var rev = sim._recv.deliver_event(
+        UInt16(0), rtok, Int32(100), UInt32(0), OpKind.RECV_MULTISHOT
+    )
+    var chunk = sim.take_chunk(rev)
+    var tok1 = disp.send_chunk(s0, sim, chunk^, UInt32(100), UInt32(0))
+    assert_equal(sim._recv.count_in_state(RecvBufState.Taken), 1)
+    assert_true(disp.streams[s0].has_in_flight_send())
+    assert_true(disp.streams[s0].send_is_chunk)
+
+    # Simulate partial send of 40 bytes.
+    assert_true(sim._ops.on_completion(tok1.raw, 40, 0, 0))
+    var ev1 = Event(tok1, Int32(40), UInt32(0), None, True, Int32(0), OpKind.SEND)
+    _ = disp.on_event(sim, ev1)
+    assert_true(disp.last_send_outcome)
+    var out1 = disp.last_send_outcome.unsafe_value().copy()
+    assert_true(not out1.completed)
+    assert_true(out1.resubmitted)
+    assert_equal(disp.streams[s0].send_offset, UInt32(40))
+    assert_equal(disp.streams[s0].send_length, UInt32(60))
+    assert_equal(sim._recv.count_in_state(RecvBufState.Taken), 1)
+
+    # Complete remaining 60 bytes.
+    var tok2 = disp.streams[s0].send_token.unsafe_value()
+    assert_true(sim._ops.on_completion(tok2.raw, 60, 0, 0))
+    var ev2 = Event(tok2, Int32(60), UInt32(0), None, True, Int32(0), OpKind.SEND)
+    _ = disp.on_event(sim, ev2)
+    var out2 = disp.last_send_outcome.unsafe_value().copy()
+    assert_true(out2.completed)
+    assert_equal(out2.total_sent, 100)
+    assert_equal(sim._recv.count_in_state(RecvBufState.Taken), 0)
+    assert_equal(sim._recv.count_in_state(RecvBufState.Idle), 4)
+    print("[PASS] C10: Partial send from RecvChunk advances offset and returns chunk once")
+
+
+def test_11_close_with_chunks_queued() raises:
+    """Close/RST with chunks queued accounts for every recv chunk and lease."""
+    var server = EchoServer(
+        ip="127.0.0.1",
+        port=0,
+        num_leases=8,
+        lease_size=4096,
+        num_recv_chunks=32,
+        recv_chunk_size=4096,
+    )
+    var cfd = _connect_client(server.port)
+    _ = shim_fd_set_rcvbuf(cfd, Int32(1024))
+    assert_equal(shim_tcp_set_linger_rst(cfd), Int32(0))
+
+    var payload = List[UInt8](length=32768, fill=UInt8(0xEF))
+    var sent = 0
+    while sent < 32768:
+        var ptr = (
+            payload.unsafe_ptr()
+            .unsafe_offset(sent)
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmAnyOrigin]()
+        )
+        var n = shim_fd_send(
+            cfd,
+            OpaquePointer[ImmAnyOrigin](unsafe_from_address=Int(ptr)),
+            32768 - sent,
+        )
+        if n > 0:
+            sent += n
+        _ = server.step(UInt64(200_000))
+        if server.total_accepted >= 1 and sent >= 16384:
+            break
+
+    _ = shim_close_fd(cfd)
+    _drain_closed(server, 1)
+    _ = server.backend.reclaim_untaken()
+    assert_equal(server.backend.available_leases(), 8)
+    assert_equal(server.backend.available_recv_chunks(), 32)
+    assert_true(server.shutdown())
+    print("[PASS] C11: Close with chunks queued returned all 32 recv chunks and 8 leases")
+
+
+def test_12_slow_readers_exhaust_buf_ring_fallback() raises:
+    """Slow readers exhausting recv buffers fall back to copy and account for all buffers."""
+    var server = EchoServer(
+        ip="127.0.0.1",
+        port=0,
+        backlog=64,
+        sq_entries=128,
+        op_capacity=256,
+        num_leases=32,
+        lease_size=4096,
+        num_recv_chunks=16,
+        recv_chunk_size=4096,
+    )
+    var num_clients = 24
+    var msg_len = 2048
+    var fds = List[Int32](capacity=num_clients)
+    var sent = List[Int](length=num_clients, fill=0)
+    var recv_bufs = List[List[UInt8]](capacity=num_clients)
+    var payloads = List[List[UInt8]](capacity=num_clients)
+
+    for i in range(num_clients):
+        var fd = _connect_client(server.port)
+        _ = shim_fd_set_rcvbuf(fd, Int32(1024))
+        fds.append(fd)
+        recv_bufs.append(List[UInt8](capacity=msg_len))
+        var p = List[UInt8](capacity=msg_len)
+        for j in range(msg_len):
+            p.append(UInt8(((i * 13) ^ (j * 37)) & 0xFF))
+        payloads.append(p^)
+
+    var scratch = List[UInt8](length=1024, fill=UInt8(0))
+    var done = 0
+    var start = shim_monotonic_ns()
+    while done < num_clients:
+        if shim_monotonic_ns() - start > UInt64(15_000_000_000):
+            raise Error("slow reader buf_ring test timed out: done=" + String(done))
+        for i in range(num_clients):
+            if sent[i] < msg_len:
+                var ptr = (
+                    payloads[i].unsafe_ptr()
+                    .unsafe_offset(sent[i])
+                    .unsafe_mut_cast[False]()
+                    .unsafe_origin_cast[ImmAnyOrigin]()
+                )
+                var n = shim_fd_send(
+                    fds[i],
+                    OpaquePointer[ImmAnyOrigin](unsafe_from_address=Int(ptr)),
+                    msg_len - sent[i],
+                )
+                if n > 0:
+                    sent[i] += n
+        _ = server.step(UInt64(500_000))
+        for i in range(num_clients):
+            if len(recv_bufs[i]) < msg_len:
+                while len(recv_bufs[i]) < msg_len:
+                    var r = shim_fd_recv(
+                        fds[i],
+                        OpaquePointer[MutAnyOrigin](unsafe_from_address=Int(scratch.unsafe_ptr())),
+                        len(scratch),
+                    )
+                    if r > 0:
+                        for k in range(r):
+                            recv_bufs[i].append(scratch[k])
+                    else:
+                        break
+                if len(recv_bufs[i]) == msg_len:
+                    done += 1
+                    _ = shim_fd_shutdown_wr(fds[i])
+
+    for i in range(num_clients):
+        assert_equal(len(recv_bufs[i]), msg_len)
+        for j in range(msg_len):
+            if recv_bufs[i][j] != payloads[i][j]:
+                raise Error("slow reader mismatch client=" + String(i) + " byte=" + String(j))
+
+    _drain_closed(server, num_clients)
+    for i in range(num_clients):
+        _ = shim_close_fd(fds[i])
+    _ = server.backend.reclaim_untaken()
+    assert_equal(server.backend.available_leases(), 32)
+    assert_equal(server.backend.available_recv_chunks(), 16)
+    assert_true(server.shutdown())
+    print("[PASS] C12: Slow readers with 16-chunk ring echoed in order & returned all buffers")
+
+
+def test_13_shutdown_with_chunk_sends_in_flight() raises:
+    """Shutdown with chunk sends in flight frees cleanly with 0 ops in flight."""
+    var server = EchoServer(
+        ip="127.0.0.1",
+        port=0,
+        backlog=128,
+        sq_entries=256,
+        op_capacity=512,
+        num_leases=64,
+        lease_size=4096,
+        num_recv_chunks=256,
+        recv_chunk_size=4096,
+    )
+    var num_clients = 64
+    var fds = List[Int32](capacity=num_clients)
+    var payload = List[UInt8](length=4096, fill=UInt8(0x9A))
+    for _ in range(num_clients):
+        var fd = _connect_client(server.port)
+        _ = shim_fd_set_rcvbuf(fd, Int32(2048))
+        fds.append(fd)
+
+    for _ in range(8):
+        for i in range(num_clients):
+            _ = shim_fd_send(
+                fds[i],
+                OpaquePointer[ImmAnyOrigin](unsafe_from_address=Int(payload.unsafe_ptr())),
+                len(payload),
+            )
+        _ = server.step(UInt64(200_000))
+
+    assert_true(server.shutdown(UInt64(2_000_000_000)))
+    assert_true(server.backend.pools_freed())
+    assert_equal(server.backend.in_flight_count(), 0)
+    for i in range(num_clients):
+        _ = shim_close_fd(fds[i])
+    print("[PASS] C13: Shutdown with chunk sends in flight drained cleanly")
+
+
 def main() raises:
     test_1_close_reuse_slot_old_completion()
     test_2_reuse_op_index_new_generation()
@@ -598,3 +812,7 @@ def main() raises:
     test_7_churn_10000_cycles()
     test_8_512_clients_unique_patterns()
     test_9_shutdown_under_load()
+    test_10_partial_send_from_chunk()
+    test_11_close_with_chunks_queued()
+    test_12_slow_readers_exhaust_buf_ring_fallback()
+    test_13_shutdown_with_chunk_sends_in_flight()

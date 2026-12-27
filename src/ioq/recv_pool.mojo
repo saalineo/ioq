@@ -53,6 +53,7 @@ struct RecvRingTracker(Movable):
     """
 
     var _num_chunks: Int
+    var _idle_count: Int
     var _entries: List[RecvBufEntry]
     var _ring_returns: List[UInt16]
 
@@ -61,11 +62,15 @@ struct RecvRingTracker(Movable):
             abort("RecvRingTracker num_chunks must be in 1..65536")
 
         self._num_chunks = num_chunks
+        self._idle_count = num_chunks
         self._entries = List[RecvBufEntry](length=num_chunks, fill=RecvBufEntry())
         self._ring_returns = List[UInt16](capacity=num_chunks)
 
     def num_chunks(self) -> Int:
         return self._num_chunks
+
+    def idle_count(self) -> Int:
+        return self._idle_count
 
     def entry(self, id: UInt16) -> RecvBufEntry:
         var idx = Int(id)
@@ -98,6 +103,7 @@ struct RecvRingTracker(Movable):
             abort("RecvRingTracker.on_kernel_deliver buffer is not Idle")
 
         self._entries[idx].state = RecvBufState.Pending
+        self._idle_count -= 1
         self._entries[idx].gen = next_generation(self._entries[idx].gen)
         event.buf_id = id
         event.chunk_generation = self._entries[idx].gen
@@ -161,6 +167,7 @@ struct RecvRingTracker(Movable):
             abort("RecvRingTracker.return_chunk generation mismatch")
 
         self._entries[idx].state = RecvBufState.Idle
+        self._idle_count += 1
         self._ring_returns.append(id)
 
     def reclaim_untaken(mut self) -> Int:
@@ -173,6 +180,7 @@ struct RecvRingTracker(Movable):
         for idx in range(self._num_chunks):
             if self._entries[idx].state == RecvBufState.Pending:
                 self._entries[idx].state = RecvBufState.Idle
+                self._idle_count += 1
                 self._entries[idx].gen = next_generation(
                     self._entries[idx].gen
                 )
@@ -192,6 +200,7 @@ struct RecvRingTracker(Movable):
         for idx in range(self._num_chunks):
             if self._entries[idx].state != RecvBufState.Idle:
                 self._entries[idx].state = RecvBufState.Idle
+                self._idle_count += 1
                 self._entries[idx].gen = next_generation(
                     self._entries[idx].gen
                 )
@@ -204,6 +213,7 @@ struct RecvRingTracker(Movable):
         self._entries.clear()
         self._ring_returns.clear()
         self._num_chunks = 0
+        self._idle_count = 0
 
     def close(deinit self):
         pass

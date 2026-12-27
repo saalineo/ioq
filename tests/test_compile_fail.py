@@ -258,6 +258,38 @@ def main() raises:
     lease^.release()
 """,
     ),
+    Case(
+        name="recv_chunk_use_after_send",
+        should_compile=False,
+        expected_error_substrings=("uninitialized",),
+        body="""\
+from src.ioq import OpKind, SimBackend
+
+def main() raises:
+    var sim = SimBackend(capacity=8, num_leases=4, lease_size=256, num_recv_chunks=4, recv_chunk_size=256, seed=1)
+    var tok = sim.receive_stream(1)
+    var ev = sim._recv.deliver_event(UInt16(0), tok, Int32(16), UInt32(0), OpKind.RECV_MULTISHOT)
+    var chunk = sim.take_chunk(ev)
+    _ = sim.send_chunk(1, chunk^, UInt32(16), UInt32(0))
+    _ = chunk.length
+""",
+    ),
+    Case(
+        name="recv_chunk_return_after_send",
+        should_compile=False,
+        expected_error_substrings=("uninitialized",),
+        body="""\
+from src.ioq import OpKind, SimBackend
+
+def main() raises:
+    var sim = SimBackend(capacity=8, num_leases=4, lease_size=256, num_recv_chunks=4, recv_chunk_size=256, seed=1)
+    var tok = sim.receive_stream(1)
+    var ev = sim._recv.deliver_event(UInt16(0), tok, Int32(16), UInt32(0), OpKind.RECV_MULTISHOT)
+    var chunk = sim.take_chunk(ev)
+    _ = sim.send_chunk(1, chunk^, UInt32(16), UInt32(0))
+    sim.return_chunk(chunk^)
+""",
+    ),
 ]
 
 

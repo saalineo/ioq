@@ -303,6 +303,9 @@ struct SimBackend(Backend, Movable):
     def take_lease(mut self, token: OpToken) -> Lease:
         return self._ops.take_lease(token)
 
+    def take_sent_chunk(mut self, token: OpToken) -> RecvChunk:
+        return self._ops.take_chunk(token)
+
     def take_chunk(mut self, event: Event) -> RecvChunk:
         return self._recv.take_chunk(event)
 
@@ -683,6 +686,47 @@ struct SimBackend(Backend, Movable):
         _ = socket
         _ = offset
         return self._schedule_send(lease^, length, False)
+
+    def send_chunk(
+        mut self,
+        socket: Int32,
+        var chunk: RecvChunk,
+        length: UInt32,
+        offset: UInt32 = 0,
+    ) -> OpToken:
+        """Submit a simulated `SEND` taking linear ownership of a `RecvChunk`."""
+        _ = socket
+        if self._shutting_down:
+            self._recv.return_chunk(chunk^)
+            abort("SimBackend.send_chunk rejected: shutting down")
+        if not self._ops.has_capacity():
+            self._recv.return_chunk(chunk^)
+            abort("SimBackend.send_chunk OpTable capacity exhausted")
+
+        var eff_len = Int32(length) if length > 0 else Int32(chunk.length)
+        var tok = self._ops.allocate(OpKind.SEND, chunk^, offset, UInt32(eff_len))
+        self._unsubmitted_ops += 1
+        var t1 = self._clock + self._rand_delay()
+        var roll = self._rng.next_range(10)
+        if roll < 5:
+            self._stage_cqe(
+                t1, tok.raw, eff_len, Int32(0), UInt32(0), False, False, OpKind.SEND, eff_len
+            )
+        elif roll < 8:
+            var short_len = self._short_or_full_len(eff_len)
+            self._stage_cqe(
+                t1, tok.raw, short_len, Int32(0), UInt32(0), False, False, OpKind.SEND, short_len
+            )
+        elif roll == 8:
+            self._stage_cqe(
+                t1, tok.raw, _SIM_ERR_BROKEN_PIPE, _SIM_ERR_BROKEN_PIPE, UInt32(0), False, False, OpKind.SEND, eff_len
+            )
+        else:
+            var err = _sim_err_conn_reset()
+            self._stage_cqe(
+                t1, tok.raw, err, err, UInt32(0), False, False, OpKind.SEND, eff_len
+            )
+        return tok
 
     def send_zc(
         mut self,

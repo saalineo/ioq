@@ -1,6 +1,6 @@
 from std.os import abort
 from src.ioq.token import TokenCodec, next_generation
-from src.ioq.types import Event, Lease, OpKind, OpToken
+from src.ioq.types import Event, Lease, OpKind, OpToken, RecvChunk
 
 
 comptime F_BUFFER: UInt32 = 1 << 0
@@ -55,6 +55,11 @@ struct OpSlot(Copyable, Movable):
     var has_result: Bool
     var _lease_capacity: Int
     var _lease_generation: UInt32
+    var has_chunk: Bool
+    var chunk_index: UInt16
+    var chunk_offset: UInt32
+    var chunk_length: UInt32
+    var _chunk_generation: UInt32
 
     def __init__(out self):
         self.state = OpState.Free
@@ -69,6 +74,11 @@ struct OpSlot(Copyable, Movable):
         self.has_result = False
         self._lease_capacity = 0
         self._lease_generation = 0
+        self.has_chunk = False
+        self.chunk_index = 0
+        self.chunk_offset = 0
+        self.chunk_length = 0
+        self._chunk_generation = 0
 
     def _clear_payload(mut self):
         self.op_kind = OpKind.NONE
@@ -81,6 +91,11 @@ struct OpSlot(Copyable, Movable):
         self.has_result = False
         self._lease_capacity = 0
         self._lease_generation = 0
+        self.has_chunk = False
+        self.chunk_index = 0
+        self.chunk_offset = 0
+        self.chunk_length = 0
+        self._chunk_generation = 0
 
 
 struct OpTable(Movable):
@@ -248,6 +263,36 @@ struct OpTable(Movable):
             l_gen,
         )
 
+    def allocate(
+        mut self,
+        op_kind: OpKind,
+        var chunk: RecvChunk,
+        chunk_offset: UInt32 = 0,
+        chunk_length: UInt32 = 0,
+    ) -> OpToken:
+        """Allocate a Free slot taking linear ownership of a RecvChunk."""
+        var c_gen = chunk.generation
+        var c_len = chunk.length
+        var c_idx = chunk^.into_index()
+        var tok = self._alloc_slot(
+            op_kind,
+            False,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        var idx = Int(TokenCodec.decode_index(tok.raw))
+        self._slots[idx].has_chunk = True
+        self._slots[idx].chunk_index = c_idx
+        self._slots[idx].chunk_offset = chunk_offset
+        self._slots[idx].chunk_length = (
+            chunk_length if chunk_length > 0 else UInt32(c_len)
+        )
+        self._slots[idx]._chunk_generation = c_gen
+        return tok
+
     @staticmethod
     def cancel_user_data(token: OpToken) -> UInt64:
         """Encode a TokenCodec.CANCEL user_data matching a target OP token."""
@@ -332,7 +377,7 @@ struct OpTable(Movable):
         )
 
         if not has_more:
-            if self._slots[idx].has_lease:
+            if self._slots[idx].has_lease or self._slots[idx].has_chunk:
                 self._slots[idx].state = OpState.Completed
             else:
                 self._free_slot(idx)
@@ -378,6 +423,21 @@ struct OpTable(Movable):
         )
         self._free_slot(idx)
         return lease^
+
+    def take_chunk(mut self, token: OpToken) -> RecvChunk:
+        """Reclaim the RecvChunk from a Completed slot and free the slot."""
+        var idx = self._validate_completed(token, "OpTable.take_chunk")
+        if not self._slots[idx].has_chunk:
+            abort("OpTable.take_chunk: slot does not hold a chunk")
+
+        var chunk = RecvChunk(
+            self._slots[idx].chunk_index,
+            Int(self._slots[idx].chunk_length),
+            Int(self._slots[idx].chunk_offset),
+            self._slots[idx]._chunk_generation,
+        )
+        self._free_slot(idx)
+        return chunk^
 
     def discard(mut self, token: OpToken):
         """Discard a Completed slot's lease/metadata and free the slot."""

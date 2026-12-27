@@ -1,5 +1,6 @@
 from std.sys import argv
 from src.ioq import EchoServer
+from src.sys.liburing import shim_tcp_set_nodelay
 
 
 def _parse_int_arg(idx: Int, default_val: Int) -> Int:
@@ -28,6 +29,7 @@ def main() raises:
         num_recv_chunks=num_chunks,
         recv_chunk_size=4096,
     )
+    _ = shim_tcp_set_nodelay(server.listener_fd, True)
     print(
         "mojo_echo_server listening on 127.0.0.1:"
         + String(server.port)

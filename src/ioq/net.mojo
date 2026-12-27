@@ -38,6 +38,7 @@ struct TcpStream(Copyable, Movable):
 
     var fd: Int32
     var send_token: Optional[OpToken]
+    var send_is_chunk: Bool
     var send_offset: UInt32
     var send_length: UInt32
     var send_total_sent: Int
@@ -49,6 +50,7 @@ struct TcpStream(Copyable, Movable):
     def __init__(out self, fd: Int32):
         self.fd = fd
         self.send_token = None
+        self.send_is_chunk = False
         self.send_offset = 0
         self.send_length = 0
         self.send_total_sent = 0
@@ -82,6 +84,37 @@ struct TcpStream(Copyable, Movable):
 
         var tok = backend.send(self.fd, lease^, length, offset)
         self.send_token = tok
+        self.send_is_chunk = False
+        self.send_offset = offset
+        self.send_length = length
+        self.send_total_sent = 0
+        return tok
+
+    def start_send_chunk[
+        B: Backend
+    ](
+        mut self,
+        mut backend: B,
+        var chunk: RecvChunk,
+        length: UInt32,
+        offset: UInt32 = 0,
+    ) raises -> OpToken:
+        """Submit a `SEND` directly from a `RecvChunk` if no send is in flight."""
+        if self.closed:
+            backend.return_chunk(chunk^)
+            raise Error("TcpStream.start_send_chunk: stream is closed")
+        if self.has_in_flight_send():
+            backend.return_chunk(chunk^)
+            raise Error("TcpStream.start_send_chunk: send already in flight")
+        if not backend.has_capacity():
+            backend.return_chunk(chunk^)
+            raise Error(
+                "TcpStream.start_send_chunk: backend OpTable capacity exhausted"
+            )
+
+        var tok = backend.send_chunk(self.fd, chunk^, length, offset)
+        self.send_token = tok
+        self.send_is_chunk = True
         self.send_offset = offset
         self.send_length = length
         self.send_total_sent = 0
@@ -90,9 +123,9 @@ struct TcpStream(Copyable, Movable):
     def on_send_completion[
         B: Backend
     ](mut self, mut backend: B, event: Event) raises -> SendOutcome:
-        """Handle a final `SEND` CQE: resubmit partial writes or release `Lease`."""
-        var lease = backend.take_lease(event.token)
+        """Handle a final `SEND` CQE: resubmit partial writes or release `Lease`/`RecvChunk`."""
         self.send_token = None
+        var is_chunk = self.send_is_chunk
 
         var err = event.error()
         if err != OK:
@@ -100,7 +133,13 @@ struct TcpStream(Copyable, Movable):
             self.send_offset = 0
             self.send_length = 0
             self.send_total_sent = 0
-            backend.release_lease(lease^)
+            self.send_is_chunk = False
+            if is_chunk:
+                var chunk = backend.take_sent_chunk(event.token)
+                backend.return_chunk(chunk^)
+            else:
+                var lease = backend.take_lease(event.token)
+                backend.release_lease(lease^)
             return SendOutcome(True, False, 0, sent, err)
 
         var n = event.bytes_transferred()
@@ -110,9 +149,17 @@ struct TcpStream(Copyable, Movable):
             self.send_offset += UInt32(n)
             self.send_length -= UInt32(n)
             if backend.has_capacity():
-                var next_tok = backend.send(
-                    self.fd, lease^, self.send_length, self.send_offset
-                )
+                var next_tok: OpToken
+                if is_chunk:
+                    var chunk = backend.take_sent_chunk(event.token)
+                    next_tok = backend.send_chunk(
+                        self.fd, chunk^, self.send_length, self.send_offset
+                    )
+                else:
+                    var lease = backend.take_lease(event.token)
+                    next_tok = backend.send(
+                        self.fd, lease^, self.send_length, self.send_offset
+                    )
                 self.send_token = next_tok
                 return SendOutcome(False, True, n, self.send_total_sent, OK)
 
@@ -121,14 +168,26 @@ struct TcpStream(Copyable, Movable):
             self.send_offset = 0
             self.send_length = 0
             self.send_total_sent = 0
-            backend.release_lease(lease^)
+            self.send_is_chunk = False
+            if is_chunk:
+                var chunk = backend.take_sent_chunk(event.token)
+                backend.return_chunk(chunk^)
+            else:
+                var lease = backend.take_lease(event.token)
+                backend.release_lease(lease^)
             return SendOutcome(True, False, n, total, WOULD_BLOCK)
 
         var total = self.send_total_sent
         self.send_offset = 0
         self.send_length = 0
         self.send_total_sent = 0
-        backend.release_lease(lease^)
+        self.send_is_chunk = False
+        if is_chunk:
+            var chunk = backend.take_sent_chunk(event.token)
+            backend.return_chunk(chunk^)
+        else:
+            var lease = backend.take_lease(event.token)
+            backend.release_lease(lease^)
         return SendOutcome(True, False, n, total, OK)
 
     def start_recv[
@@ -385,6 +444,25 @@ struct StreamDispatcher(Movable):
             raise Error("StreamDispatcher.send: invalid stream_idx")
         var tok = self.streams[stream_idx].start_send(
             backend, lease^, length, offset
+        )
+        self._bind_token(tok, stream_idx)
+        return tok
+
+    def send_chunk[
+        B: Backend
+    ](
+        mut self,
+        stream_idx: Int,
+        mut backend: B,
+        var chunk: RecvChunk,
+        length: UInt32,
+        offset: UInt32 = 0,
+    ) raises -> OpToken:
+        if stream_idx < 0 or stream_idx >= len(self.streams):
+            backend.return_chunk(chunk^)
+            raise Error("StreamDispatcher.send_chunk: invalid stream_idx")
+        var tok = self.streams[stream_idx].start_send_chunk(
+            backend, chunk^, length, offset
         )
         self._bind_token(tok, stream_idx)
         return tok
