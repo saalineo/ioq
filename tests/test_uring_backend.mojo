@@ -20,6 +20,7 @@ from src.ioq import (
     OpToken,
     ProvidedBufRing,
     RecvBufState,
+    SyncMode,
     TIMED_OUT,
     TokenCodec,
     UringBackend,
@@ -37,6 +38,7 @@ from src.sys.liburing import (
     shim_prep_recv_multishot,
     shim_prep_send,
     shim_sock_nonblock_cloexec,
+    uring_prep_fsync,
     uring_prep_read_fixed,
     uring_prep_write_fixed,
     uring_sqe_set_data64,
@@ -390,6 +392,30 @@ def test_read_write_fixed_sqe_prep() raises:
     assert_equal(sqe_w.user_data, UInt64(0x2222))
 
 
+def test_fsync_sqe_prep() raises:
+    assert_equal(SyncMode.DATA_ONLY.fsync_flags(), UInt32(1))
+    assert_equal(SyncMode.FULL.fsync_flags(), UInt32(0))
+
+    var sqe_data = IoUringSqe()
+    var d_ptr = Pointer(to=sqe_data)
+    uring_prep_fsync(d_ptr, Int32(11), SyncMode.DATA_ONLY.fsync_flags())
+    uring_sqe_set_data64(d_ptr, UInt64(0x3333))
+    # IORING_OP_FSYNC == 3, IORING_FSYNC_DATASYNC == 1
+    assert_equal(sqe_data.opcode, UInt8(3))
+    assert_equal(sqe_data.fd, Int32(11))
+    assert_equal(sqe_data.op_flags, UInt32(1))
+    assert_equal(sqe_data.user_data, UInt64(0x3333))
+
+    var sqe_full = IoUringSqe()
+    var f_ptr = Pointer(to=sqe_full)
+    uring_prep_fsync(f_ptr, Int32(12), SyncMode.FULL.fsync_flags())
+    uring_sqe_set_data64(f_ptr, UInt64(0x4444))
+    assert_equal(sqe_full.opcode, UInt8(3))
+    assert_equal(sqe_full.fd, Int32(12))
+    assert_equal(sqe_full.op_flags, UInt32(0))
+    assert_equal(sqe_full.user_data, UInt64(0x4444))
+
+
 def test_uring_backend_file_read_write_fixed() raises:
     try:
         var ub = UringBackend(
@@ -435,6 +461,20 @@ def test_uring_backend_file_read_write_fixed() raises:
         var ret_w1 = ub.take_lease(tok_w1)
         ub.release_lease(ret_w0^)
         ub.release_lease(ret_w1^)
+
+        # Sync with DATA_ONLY and FULL modes
+        var tok_sync_d = ub.sync(Int32(fd), SyncMode.DATA_ONLY)
+        var tok_sync_f = ub.sync(Int32(fd), SyncMode.FULL)
+        var done_s = 0
+        while done_s < 2:
+            _ = ub.wait(events, UInt64(1_000_000_000), 64)
+            for i in range(len(events)):
+                var ev = events[i].copy()
+                if ev.token == tok_sync_d or ev.token == tok_sync_f:
+                    assert_equal(ev.err, 0)
+                    assert_equal(ev.res, 0)
+                    done_s += 1
+            events.clear()
 
         # Read back out-of-order (offset 128 first, then offset 0) + EOF read at offset 4096
         var l_r1 = ub.acquire_lease()._unsafe_take_element()
@@ -543,6 +583,8 @@ def main() raises:
     print("[PASS] IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL SQE prep and monotonic clock")
     test_read_write_fixed_sqe_prep()
     print("[PASS] read_fixed and write_fixed SQE prep")
+    test_fsync_sqe_prep()
+    print("[PASS] SyncMode and io_uring_prep_fsync SQE prep")
     test_uring_backend_init_and_teardown()
     test_uring_backend_file_read_write_fixed()
     test_uring_backend_wait_and_shutdown()

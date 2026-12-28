@@ -11,7 +11,15 @@ from src.ioq.op_table import (
 )
 from src.ioq.recv_pool import RecvBufState, RecvRingTracker
 from src.ioq.token import TokenCodec
-from src.ioq.types import Backend, Event, Lease, OpKind, OpToken, RecvChunk
+from src.ioq.types import (
+    Backend,
+    Event,
+    Lease,
+    OpKind,
+    OpToken,
+    RecvChunk,
+    SyncMode,
+)
 
 
 comptime _SIM_ERR_NOENT: Int32 = -2
@@ -893,8 +901,9 @@ struct SimBackend(Backend, Movable):
             "write", OpKind.WRITE, lease^, length, False, _SIM_ERR_INVALID_ARG
         )
 
-    def sync(mut self, fd: Int32) -> OpToken:
+    def sync(mut self, fd: Int32, mode: SyncMode = SyncMode.FULL) -> OpToken:
         """Queue a simulated `SYNC` (fsync/fdatasync) operation."""
+        _ = mode
         return self._schedule_status_op(
             "sync", OpKind.SYNC, 8, _SIM_ERR_IO, _SIM_ERR_BAD_FD
         )

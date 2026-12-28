@@ -180,8 +180,35 @@ struct Event(Copyable, Movable):
         return Int(self.res) if (self.err == 0 and self.res >= 0) else 0
 
 
+struct SyncMode(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
+    """Explicit file durability mode for Backend.sync."""
+
+    var code: UInt8
+
+    comptime DATA_ONLY = SyncMode(0)
+    comptime FULL = SyncMode(1)
+
+    def __init__(out self, code: UInt8):
+        self.code = code
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.code == other.code
+
+    def fsync_flags(self) -> UInt32:
+        """Return Linux io_uring_prep_fsync flags (IORING_FSYNC_DATASYNC or 0)."""
+        if self.code == Self.DATA_ONLY.code:
+            return UInt32(1)
+        return UInt32(0)
+
+    def write_to[W: Writer](self, mut writer: W):
+        if self.code == Self.DATA_ONLY.code:
+            writer.write("DATA_ONLY")
+        else:
+            writer.write("FULL")
+
+
 trait Backend:
-    """Async I/O backend interface taking linear ownership of `Lease` on submit."""
+    """Async I/O backend interface taking linear ownership of Lease on submit."""
 
     def has_capacity(self) -> Bool:
         """Return True if the backend has capacity for another in-flight op."""
@@ -263,6 +290,16 @@ trait Backend:
         _ = offset
         self.release_lease(lease^)
         raise Error("Backend.write not implemented")
+
+    def sync(
+        mut self,
+        fd: Int32,
+        mode: SyncMode = SyncMode.FULL,
+    ) raises -> OpToken:
+        """Submit a file durability sync (DATA_ONLY or FULL)."""
+        _ = fd
+        _ = mode
+        raise Error("Backend.sync not implemented")
 
     def submit(mut self) raises -> Int: ...
 

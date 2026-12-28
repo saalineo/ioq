@@ -14,7 +14,15 @@ from src.ioq.errors import (
     normalize_errno,
 )
 from src.ioq.token import TokenCodec, DecodedToken, next_generation
-from src.ioq.types import OpToken, OpKind, Lease, RecvChunk, Event, Backend
+from src.ioq.types import (
+    OpToken,
+    OpKind,
+    Lease,
+    RecvChunk,
+    Event,
+    SyncMode,
+    Backend,
+)
 from src.ioq.op_table import (
     OpState,
     OpSlot,

@@ -4,7 +4,15 @@ from src.ioq.lease_pool import LeasePool
 from src.ioq.op_table import F_BUFFER, F_MORE, OpTable
 from src.ioq.recv_pool import RecvBufState, RecvRingTracker
 from src.ioq.token import TokenCodec
-from src.ioq.types import Backend, Event, Lease, OpKind, OpToken, RecvChunk
+from src.ioq.types import (
+    Backend,
+    Event,
+    Lease,
+    OpKind,
+    OpToken,
+    RecvChunk,
+    SyncMode,
+)
 from src.sys.liburing import (
     IoUringCqe,
     IoUringSqe,
@@ -38,6 +46,7 @@ from src.sys.liburing import (
     uring_cqe_get_data64,
     uring_get_sqe,
     uring_peek_batch_cqe,
+    uring_prep_fsync,
     uring_prep_read_fixed,
     uring_prep_write_fixed,
     uring_queue_exit,
@@ -779,6 +788,22 @@ struct UringBackend(Backend, Movable):
             offset,
             Int32(l_idx),
         )
+        uring_sqe_set_data64(sqe, tok.raw)
+        return tok
+
+    def sync(
+        mut self,
+        fd: Int32,
+        mode: SyncMode = SyncMode.FULL,
+    ) raises -> OpToken:
+        """Submit `IORING_OP_FSYNC` with `IORING_FSYNC_DATASYNC` (DATA_ONLY) or `0` (FULL)."""
+        if self._shutting_down:
+            raise Error("UringBackend is shutting down: sync rejected")
+        if not self._ops.has_capacity():
+            raise Error("UringBackend OpTable capacity exhausted")
+        var sqe = self.get_sqe_or_submit()
+        var tok = self._ops.allocate(OpKind.SYNC)
+        uring_prep_fsync(sqe, fd, mode.fsync_flags())
         uring_sqe_set_data64(sqe, tok.raw)
         return tok
 

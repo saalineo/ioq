@@ -1,7 +1,7 @@
 from src.ioq.lease_pool import LeasePool
 from src.ioq.sim_backend import SimBackend
 from src.ioq.timer import TimerCallback, TimerEntry, TimerQueue
-from src.ioq.types import Backend, Event, Lease, OpToken, RecvChunk
+from src.ioq.types import Backend, Event, Lease, OpToken, RecvChunk, SyncMode
 
 
 comptime TaskCallback = def(UInt64) thin -> None
@@ -470,6 +470,19 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
             self.return_lease(lease^)
             raise Error("Shard is shutting down: new submissions rejected")
         var tok = self.backend.write(fd, lease^, length, offset)
+        if task_id != 0:
+            self.register_op_task(tok, task_id)
+        return tok
+
+    def submit_sync(
+        mut self,
+        fd: Int32,
+        mode: SyncMode = SyncMode.FULL,
+        task_id: UInt64 = 0,
+    ) raises -> OpToken:
+        if self.shutting_down:
+            raise Error("Shard is shutting down: new submissions rejected")
+        var tok = self.backend.sync(fd, mode)
         if task_id != 0:
             self.register_op_task(tok, task_id)
         return tok

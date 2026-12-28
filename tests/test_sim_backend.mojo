@@ -19,6 +19,7 @@ from src.ioq import (
     OpToken,
     RecvBufState,
     SimBackend,
+    SyncMode,
 )
 
 
@@ -52,6 +53,12 @@ def _write_via_backend_trait[
     offset: UInt64,
 ) raises -> OpToken:
     return backend.write(Int32(8), lease^, length, offset)
+
+
+def _sync_via_backend_trait[
+    B: Backend
+](mut backend: B, mode: SyncMode) raises -> OpToken:
+    return backend.sync(Int32(8), mode)
 
 
 def _run_trait_and_lease_roundtrip() -> Tuple[Int, Int, Int, Int, Int, Bool]:
@@ -116,16 +123,22 @@ def test_backend_trait_and_lease_ownership() raises:
     var t2 = _read_via_backend_trait(sim, l2^, UInt32(32), UInt64(16))
     var l3 = _take_lease_opt(sim.acquire_lease())
     var t3 = _write_via_backend_trait(sim, l3^, UInt32(32), UInt64(48))
+    var t4 = _sync_via_backend_trait(sim, SyncMode.DATA_ONLY)
     var sub = sim.submit()
-    assert_equal(sub, 3)
+    assert_equal(sub, 4)
 
     var events = List[Event]()
+    var t4_done = False
     while True:
         _ = sim.poll(events, 8)
+        for i in range(len(events)):
+            if events[i].token == t4:
+                t4_done = True
         if (
             sim.is_op_completed(t1)
             and sim.is_op_completed(t2)
             and sim.is_op_completed(t3)
+            and t4_done
         ):
             break
 

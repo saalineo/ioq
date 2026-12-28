@@ -565,6 +565,9 @@ def uring_prep_read_fixed(
     )
 
 
+comptime IORING_FSYNC_DATASYNC: UInt32 = 1
+
+
 def uring_prep_write_fixed(
     sqe: Pointer[IoUringSqe, MutAnyOrigin],
     fd: Int32,
@@ -575,6 +578,16 @@ def uring_prep_write_fixed(
 ):
     external_call["io_uring_prep_write_fixed", NoneType](
         sqe, c_int(fd), buf, c_uint(nbytes), offset, c_int(buf_index)
+    )
+
+
+def uring_prep_fsync(
+    sqe: Pointer[IoUringSqe, MutAnyOrigin],
+    fd: Int32,
+    fsync_flags: UInt32,
+):
+    external_call["io_uring_prep_fsync", NoneType](
+        sqe, c_int(fd), c_uint(fsync_flags)
     )
 
 
