@@ -532,3 +532,34 @@ int ioq_count_open_fds(void) {
     closedir(d);
     return count;
 }
+
+int ioq_register_iowq_max_workers(
+    void *ring,
+    unsigned int bounded,
+    unsigned int unbounded
+) {
+    unsigned int values[2] = { bounded, unbounded };
+    return io_uring_register_iowq_max_workers((struct io_uring *)ring, values);
+}
+
+int ioq_fadvise_dontneed(int fd, off_t offset, off_t len) {
+    int rc = posix_fadvise(fd, offset, len, POSIX_FADV_DONTNEED);
+    return rc == 0 ? 0 : -rc;
+}
+
+int ioq_count_task_threads(void) {
+    DIR *d = opendir("/proc/self/task");
+    if (!d) {
+        return -errno;
+    }
+    int count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
+            continue;
+        }
+        count++;
+    }
+    closedir(d);
+    return count;
+}

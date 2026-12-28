@@ -942,6 +942,26 @@ def shim_send_sigint_self() -> Int32:
     return external_call["ioq_send_sigint_self", c_int]()
 
 
+def shim_register_iowq_max_workers(
+    ring: OpaquePointer[MutAnyOrigin],
+    bounded: UInt32,
+    unbounded: UInt32,
+) -> Int32:
+    return external_call["ioq_register_iowq_max_workers", c_int](
+        ring, c_uint(bounded), c_uint(unbounded)
+    )
+
+
+def shim_fadvise_dontneed(fd: Int32, offset: Int64, length: Int64) -> Int32:
+    return external_call["ioq_fadvise_dontneed", c_int](
+        c_int(fd), offset, length
+    )
+
+
+def shim_count_task_threads() -> Int32:
+    return external_call["ioq_count_task_threads", c_int]()
+
+
 def shim_poll_rw(fd: Int32, events: Int32, timeout_ms: Int32) -> Int32:
     return external_call["ioq_poll_rw", c_int](
         c_int(fd), c_int(events), c_int(timeout_ms)

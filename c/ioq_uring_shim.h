@@ -162,6 +162,15 @@ int ioq_poll_rw(int fd, int events, int timeout_ms);
 void ioq_sleep_ms(int ms);
 int ioq_count_open_fds(void);
 
+/* io-wq worker cap, fadvise, and /proc/self/task thread count helpers */
+int ioq_register_iowq_max_workers(
+    void *ring,
+    unsigned int bounded,
+    unsigned int unbounded
+);
+int ioq_fadvise_dontneed(int fd, off_t offset, off_t len);
+int ioq_count_task_threads(void);
+
 #ifdef __cplusplus
 }
 #endif

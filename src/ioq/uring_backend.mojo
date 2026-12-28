@@ -27,6 +27,7 @@ from src.sys.liburing import (
     shim_buf_ring_init,
     shim_buf_ring_tail,
     shim_close_fd,
+    shim_count_task_threads,
     shim_cq_has_overflow,
     shim_cq_ready,
     shim_free_aligned,
@@ -39,6 +40,7 @@ from src.sys.liburing import (
     shim_prep_recv_multishot,
     shim_prep_send,
     shim_register_buf_ring,
+    shim_register_iowq_max_workers,
     shim_sock_nonblock_cloexec,
     shim_submit_and_wait_timeout,
     shim_unregister_buf_ring,
@@ -324,6 +326,11 @@ struct UringBackend(Backend, Movable):
     var _cq_overflow_count: Int
     var _tracked_fds: List[Int32]
     var _cqe_scratch: List[Optional[Pointer[IoUringCqe, MutUntrackedOrigin]]]
+    var _baseline_task_threads: Int32
+    var _peak_task_threads: Int32
+    var _total_file_ops: Int
+    var _in_flight_file_ops: Int
+    var _iowq_fallback_ops: Int
 
     def __init__(
         out self,
@@ -336,6 +343,8 @@ struct UringBackend(Backend, Movable):
         num_recv_chunks: Int = 256,
         recv_chunk_size: Int = 4096,
         recv_bgid: UInt16 = 0,
+        iowq_max_bounded: Int = -1,
+        iowq_max_unbounded: Int = -1,
     ) raises:
         if sq_entries == 0:
             raise Error("UringBackend sq_entries must be positive")
@@ -370,6 +379,14 @@ struct UringBackend(Backend, Movable):
         self._cqe_scratch = List[
             Optional[Pointer[IoUringCqe, MutUntrackedOrigin]]
         ](length=64, fill=None)
+        var base_threads = shim_count_task_threads()
+        if base_threads < 1:
+            base_threads = 1
+        self._baseline_task_threads = base_threads
+        self._peak_task_threads = base_threads
+        self._total_file_ops = 0
+        self._in_flight_file_ops = 0
+        self._iowq_fallback_ops = 0
 
         var iovecs = self._leases.build_iovecs()
         var reg_rc = uring_register_buffers(
@@ -401,6 +418,48 @@ struct UringBackend(Backend, Movable):
             self._initialized = False
             self._buffers_registered = False
             raise err^
+
+        if iowq_max_bounded >= 0 or iowq_max_unbounded >= 0:
+            var b = UInt32(iowq_max_bounded) if iowq_max_bounded >= 0 else UInt32(0)
+            var u = UInt32(iowq_max_unbounded) if iowq_max_unbounded >= 0 else UInt32(0)
+            self.register_iowq_max_workers(b, u)
+
+    def register_iowq_max_workers(
+        mut self, bounded: UInt32, unbounded: UInt32
+    ) raises:
+        """Cap kernel `io-wq` bounded and unbounded worker threads for this ring."""
+        if not self._initialized or not self._ring:
+            raise Error("UringBackend is not initialized")
+        var rc = shim_register_iowq_max_workers(
+            self._ring_ptr(), bounded, unbounded
+        )
+        if rc < 0:
+            raise Error(
+                "io_uring_register_iowq_max_workers failed with errno "
+                + String(rc)
+            )
+
+    def task_thread_count(self) -> Int:
+        var c = shim_count_task_threads()
+        return Int(c) if c >= 0 else 0
+
+    def peak_task_threads(self) -> Int:
+        return Int(self._peak_task_threads)
+
+    def file_op_count(self) -> Int:
+        return self._total_file_ops
+
+    def iowq_fallback_count(self) -> Int:
+        return self._iowq_fallback_ops
+
+    def reset_iowq_stats(mut self):
+        var cur = shim_count_task_threads()
+        if cur < 1:
+            cur = 1
+        self._baseline_task_threads = cur
+        self._peak_task_threads = cur
+        self._total_file_ops = 0
+        self._iowq_fallback_ops = 0
 
     def sq_entries(self) -> UInt32:
         return self._sq_entries
@@ -745,6 +804,8 @@ struct UringBackend(Backend, Movable):
             Int32(l_idx),
         )
         uring_sqe_set_data64(sqe, tok.raw)
+        self._total_file_ops += 1
+        self._in_flight_file_ops += 1
         return tok
 
     def write(
@@ -789,6 +850,8 @@ struct UringBackend(Backend, Movable):
             Int32(l_idx),
         )
         uring_sqe_set_data64(sqe, tok.raw)
+        self._total_file_ops += 1
+        self._in_flight_file_ops += 1
         return tok
 
     def sync(
@@ -805,6 +868,8 @@ struct UringBackend(Backend, Movable):
         var tok = self._ops.allocate(OpKind.SYNC)
         uring_prep_fsync(sqe, fd, mode.fsync_flags())
         uring_sqe_set_data64(sqe, tok.raw)
+        self._total_file_ops += 1
+        self._in_flight_file_ops += 1
         return tok
 
     def submit(mut self) raises -> Int:
@@ -863,6 +928,18 @@ struct UringBackend(Backend, Movable):
                     var ev = ev_opt.take()
                     if ev.op_kind == OpKind.ACCEPT and ev.res >= 0:
                         self.track_fd(ev.res)
+                    elif (
+                        ev.op_kind == OpKind.READ_FIXED
+                        or ev.op_kind == OpKind.WRITE_FIXED
+                        or ev.op_kind == OpKind.SYNC
+                    ):
+                        if self._in_flight_file_ops > 0:
+                            self._in_flight_file_ops -= 1
+                        var cur_threads = shim_count_task_threads()
+                        if cur_threads > self._peak_task_threads:
+                            self._peak_task_threads = cur_threads
+                        if cur_threads > self._baseline_task_threads:
+                            self._iowq_fallback_ops += 1
                     events.append(ev^)
                     delivered += 1
         if n > 0:

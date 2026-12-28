@@ -30,4 +30,7 @@ from src.sys.liburing import (
     uring_cq_advance,
     c_aligned_alloc,
     c_free,
+    shim_register_iowq_max_workers,
+    shim_fadvise_dontneed,
+    shim_count_task_threads,
 )

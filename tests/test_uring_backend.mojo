@@ -463,6 +463,7 @@ def test_uring_backend_file_read_write_fixed() raises:
         ub.release_lease(ret_w1^)
 
         # Sync with DATA_ONLY and FULL modes
+        ub.register_iowq_max_workers(UInt32(2), UInt32(1))
         var tok_sync_d = ub.sync(Int32(fd), SyncMode.DATA_ONLY)
         var tok_sync_f = ub.sync(Int32(fd), SyncMode.FULL)
         var done_s = 0
@@ -475,6 +476,9 @@ def test_uring_backend_file_read_write_fixed() raises:
                     assert_equal(ev.res, 0)
                     done_s += 1
             events.clear()
+        assert_true(ub.file_op_count() >= 4)
+        assert_true(ub.task_thread_count() >= 1)
+        assert_true(ub.peak_task_threads() >= 1)
 
         # Read back out-of-order (offset 128 first, then offset 0) + EOF read at offset 4096
         var l_r1 = ub.acquire_lease()._unsafe_take_element()
