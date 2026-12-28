@@ -152,6 +152,22 @@ struct OpTable(Movable):
                 count += 1
         return count
 
+    def leases_held_count(self) -> Int:
+        """Return count of non-Free slots currently holding a Lease."""
+        var count = 0
+        for i in range(self._capacity):
+            if self._slots[i].state != OpState.Free and self._slots[i].has_lease:
+                count += 1
+        return count
+
+    def chunks_held_count(self) -> Int:
+        """Return count of non-Free slots currently holding a RecvChunk."""
+        var count = 0
+        for i in range(self._capacity):
+            if self._slots[i].state != OpState.Free and self._slots[i].has_chunk:
+                count += 1
+        return count
+
     def has_capacity(self) -> Bool:
         return len(self._free_list) > 0
 

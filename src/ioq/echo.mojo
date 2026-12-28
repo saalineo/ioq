@@ -1,5 +1,6 @@
 from std.ffi import c_size_t, external_call
 from std.memory import OpaquePointer, Pointer
+from std.os import abort
 from src.ioq.errors import CANCELLED, NO_BUFS, OK
 from src.ioq.net import StreamDispatcher
 from src.ioq.op_table import F_BUFFER
@@ -8,6 +9,7 @@ from src.ioq.types import Event, Lease, OpKind, OpToken, RecvChunk
 from src.ioq.uring_backend import UringBackend
 from src.sys.liburing import (
     shim_close_fd,
+    shim_count_open_fds,
     shim_install_sigint_handler,
     shim_reset_sigint,
     shim_sigint_received,
@@ -26,6 +28,7 @@ struct EchoConn(Copyable, Movable):
     var closed: Bool
     var in_dirty: Bool
     var close_token: Optional[OpToken]
+    var last_progress_ns: UInt64
 
     def __init__(out self):
         self.outbox = List[UInt8]()
@@ -36,6 +39,7 @@ struct EchoConn(Copyable, Movable):
         self.closed = False
         self.in_dirty = False
         self.close_token = None
+        self.last_progress_ns = 0
 
     def reset(mut self):
         self.outbox.clear()
@@ -46,6 +50,7 @@ struct EchoConn(Copyable, Movable):
         self.closed = False
         self.in_dirty = False
         self.close_token = None
+        self.last_progress_ns = 0
 
     def remaining(self) -> Int:
         return len(self.outbox) - self.outbox_offset
@@ -73,6 +78,11 @@ struct EchoServer(Movable):
     var total_send_errors: Int
     var total_cancelled: Int
     var total_closed: Int
+    var total_send_timeouts: Int
+    var total_enobufs: Int
+    var send_timeout_ns: UInt64
+    var debug_checks: Bool
+    var _baseline_fd_count: Int32
     var _min_free_chunks: Int
 
     def __init__(
@@ -86,6 +96,8 @@ struct EchoServer(Movable):
         lease_size: Int = 4096,
         num_recv_chunks: Int = 512,
         recv_chunk_size: Int = 4096,
+        send_timeout_ns: UInt64 = 0,
+        debug_checks: Bool = False,
     ) raises:
         var bound_port: Int32 = 0
         var lfd = shim_tcp_listen(ip, port, backlog, bound_port)
@@ -128,6 +140,11 @@ struct EchoServer(Movable):
         self.total_send_errors = 0
         self.total_cancelled = 0
         self.total_closed = 0
+        self.total_send_timeouts = 0
+        self.total_enobufs = 0
+        self.send_timeout_ns = send_timeout_ns
+        self.debug_checks = debug_checks
+        self._baseline_fd_count = shim_count_open_fds()
         self._min_free_chunks = num_recv_chunks // 4
 
     def active_connections(self) -> Int:
@@ -337,10 +354,106 @@ struct EchoServer(Movable):
                 return s_idx
         return -1
 
+    def debug_assert_invariants(mut self):
+        """Assert zero leaked Leases, RecvChunks, OpTable slots, and FDs."""
+        if self.backend.is_shutting_down():
+            return
+
+        var expected_lease_sends = 0
+        var expected_chunk_sends = 0
+        var expected_ops = (
+            1 if self.disp.listeners[self.listener_idx].is_accepting() else 0
+        )
+        var active_conns = 0
+
+        for i in range(len(self.conns)):
+            if not self.conns[i].closed:
+                active_conns += 1
+                if self.disp.streams[i].recv_active:
+                    expected_ops += 1
+                if self.disp.streams[i].has_in_flight_send():
+                    expected_ops += 1
+                    if self.disp.streams[i].send_is_chunk:
+                        expected_chunk_sends += 1
+                    else:
+                        expected_lease_sends += 1
+                if self.conns[i].closing and Bool(self.conns[i].close_token):
+                    expected_ops += 1
+
+        var leases_in_use = self.backend.leases_in_use()
+        var op_leases = self.backend.op_leases_held()
+        if leases_in_use != expected_lease_sends or leases_in_use != op_leases:
+            abort(
+                "EchoServer Lease leak: leases_in_use="
+                + String(leases_in_use)
+                + " op_leases="
+                + String(op_leases)
+                + " expected="
+                + String(expected_lease_sends)
+            )
+
+        var chunks_taken = self.backend.chunks_taken()
+        var op_chunks = self.backend.op_chunks_held()
+        if chunks_taken != expected_chunk_sends or chunks_taken != op_chunks:
+            abort(
+                "EchoServer RecvChunk leak: chunks_taken="
+                + String(chunks_taken)
+                + " op_chunks="
+                + String(op_chunks)
+                + " expected="
+                + String(expected_chunk_sends)
+            )
+
+        var total_chunks = (
+            self.backend.available_recv_chunks()
+            + self.backend.chunks_pending()
+            + chunks_taken
+        )
+        if total_chunks != self.backend.recv_chunk_capacity():
+            abort(
+                "EchoServer RecvChunk accounting mismatch: total="
+                + String(total_chunks)
+                + " cap="
+                + String(self.backend.recv_chunk_capacity())
+            )
+
+        var op_active = self.backend.op_active_count()
+        var op_completed = self.backend.op_completed_count()
+        if op_active != expected_ops or op_completed != 0:
+            abort(
+                "EchoServer OpTable leak: active="
+                + String(op_active)
+                + " expected="
+                + String(expected_ops)
+                + " completed="
+                + String(op_completed)
+            )
+
+        if self._baseline_fd_count >= 0:
+            var open_fds = shim_count_open_fds()
+            if open_fds >= 0:
+                if open_fds > self._baseline_fd_count + Int32(active_conns):
+                    abort(
+                        "EchoServer FD leak: open_fds="
+                        + String(open_fds)
+                        + " baseline="
+                        + String(self._baseline_fd_count)
+                        + " active_conns="
+                        + String(active_conns)
+                    )
+                if active_conns == 0 and open_fds != self._baseline_fd_count:
+                    abort(
+                        "EchoServer FD leak at idle: open_fds="
+                        + String(open_fds)
+                        + " baseline="
+                        + String(self._baseline_fd_count)
+                    )
+
     def step(mut self, timeout_ns: UInt64 = UInt64(10_000_000)) raises -> Int:
         """Run one `wait()` + event dispatch + flush cycle; returns events processed."""
         self._events.clear()
         var n = self.backend.wait(self._events, timeout_ns, 1024)
+        var now = self.backend.now_ns()
 
         for i in range(len(self._events)):
             var ev = self._events[i].copy()
@@ -353,6 +466,7 @@ struct EchoServer(Movable):
                     else:
                         while len(self.conns) <= s_idx:
                             self.conns.append(EchoConn())
+                    self.conns[s_idx].last_progress_ns = now
                     self.total_accepted += 1
                     _ = self.disp.start_recv(s_idx, self.backend)
                 elif (
@@ -365,12 +479,24 @@ struct EchoServer(Movable):
                 if s_idx < 0:
                     continue
                 if (ev.flags & F_BUFFER) != 0 and ev.res > 0:
+                    if (
+                        not self.disp.streams[s_idx].has_in_flight_send()
+                        and self.conns[s_idx].remaining() == 0
+                    ):
+                        self.conns[s_idx].last_progress_ns = now
                     var chunk = self.backend.take_chunk(ev)
                     self._handle_recv_chunk(s_idx, chunk^)
                 _ = self.disp.on_event(self.backend, ev)
                 if ev.final:
                     var err = ev.error()
                     if err == NO_BUFS:
+                        self.total_enobufs += 1
+                        if (
+                            self.conns[s_idx].error_seen
+                            or self.conns[s_idx].closing
+                        ):
+                            self.disp.streams[s_idx].recv_paused = False
+                            self._maybe_finish_stream(s_idx)
                         continue
                     if err == CANCELLED:
                         self.total_cancelled += 1
@@ -385,6 +511,8 @@ struct EchoServer(Movable):
                 _ = self.disp.on_event(self.backend, ev)
                 if s_idx >= 0 and self.disp.last_send_outcome:
                     var outcome = self.disp.last_send_outcome.unsafe_value().copy()
+                    if outcome.bytes_transferred > 0:
+                        self.conns[s_idx].last_progress_ns = now
                     if outcome.completed:
                         if outcome.error != OK:
                             self.total_send_errors += 1
@@ -425,6 +553,39 @@ struct EchoServer(Movable):
                 for j in range(rem):
                     self._dirty_conns[j] = self._dirty_conns[n_dirty + j]
                 self._dirty_conns.resize(rem, 0)
+
+        if self.send_timeout_ns > 0:
+            var check_now = self.backend.now_ns()
+            for s_idx in range(len(self.conns)):
+                if (
+                    not self.conns[s_idx].closed
+                    and not self.conns[s_idx].closing
+                    and not self.conns[s_idx].error_seen
+                    and (
+                        self.disp.streams[s_idx].has_in_flight_send()
+                        or self.conns[s_idx].remaining() > 0
+                    )
+                    and check_now >= self.conns[s_idx].last_progress_ns
+                    and (check_now - self.conns[s_idx].last_progress_ns)
+                    >= self.send_timeout_ns
+                ):
+                    if self.disp.streams[s_idx].send_token:
+                        if self.backend.has_capacity():
+                            self.total_send_timeouts += 1
+                            self.conns[s_idx].error_seen = True
+                            self.conns[s_idx].clear_outbox()
+                            _ = self.backend.cancel(
+                                self.disp.streams[s_idx].send_token.unsafe_value()
+                            )
+                            self._maybe_finish_stream(s_idx)
+                    else:
+                        self.total_send_timeouts += 1
+                        self.conns[s_idx].error_seen = True
+                        self.conns[s_idx].clear_outbox()
+                        self._maybe_finish_stream(s_idx)
+
+        if self.debug_checks:
+            self.debug_assert_invariants()
 
         return n
 

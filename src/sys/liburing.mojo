@@ -924,3 +924,7 @@ def shim_poll_rw(fd: Int32, events: Int32, timeout_ms: Int32) -> Int32:
 
 def shim_sleep_ms(ms: Int32):
     external_call["ioq_sleep_ms", NoneType](c_int(ms))
+
+
+def shim_count_open_fds() -> Int32:
+    return external_call["ioq_count_open_fds", c_int]()

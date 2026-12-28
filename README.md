@@ -168,3 +168,21 @@ pixi run build-tests
 ./build/test_uring
 bash scripts/run_m0_bench.sh
 ```
+
+### M2 Stress & Soak Verification (`tests/stress_m2.py`)
+
+Run the 30-minute continuous cancel, backpressure, `ENOBUFS`, and `SO_LINGER=0` RST soak test:
+
+```bash
+./scripts/run_m2_soak.sh --30m-only
+```
+
+- **30-minute soak (passed):**
+  - `SHUTDOWN clean=True` with `accepted=116854`, `closed=116854`, `echoed_bytes=53558855315`
+  - `quiesce_checks=30` (all 30 checks returned `/proc/<pid>/fd=5 == baseline=5`), `max_fds=41`, `client_errs=0`
+  - Workload & fault counts: `rst=35995`, `stall=20702`, `burst=14256`, `echo=45901`, `enobufs=8302570`, `cancelled=20692`, `send_timeouts=20691`, `send_errors=46630`
+- **24-hour exit soak (not yet run):**
+  - Deferred for now; can be launched in the background anytime with:
+    ```bash
+    ./scripts/run_m2_soak.sh --24h-only
+    ```

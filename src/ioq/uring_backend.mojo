@@ -419,8 +419,32 @@ struct UringBackend(Backend, Movable):
     def available_leases(self) -> Int:
         return self._leases.available()
 
+    def leases_in_use(self) -> Int:
+        return self._leases.in_use_count()
+
     def available_recv_chunks(self) -> Int:
         return self._buf_ring._tracker.idle_count()
+
+    def chunks_taken(self) -> Int:
+        return self._buf_ring._tracker.count_in_state(RecvBufState.Taken)
+
+    def chunks_pending(self) -> Int:
+        return self._buf_ring._tracker.count_in_state(RecvBufState.Pending)
+
+    def op_leases_held(self) -> Int:
+        return self._ops.leases_held_count()
+
+    def op_chunks_held(self) -> Int:
+        return self._ops.chunks_held_count()
+
+    def op_active_count(self) -> Int:
+        return self._ops.active_count()
+
+    def op_completed_count(self) -> Int:
+        return self._ops.completed_count()
+
+    def tracked_fd_count(self) -> Int:
+        return len(self._tracked_fds)
 
     def recv_chunk_capacity(self) -> Int:
         return self._buf_ring.entries()

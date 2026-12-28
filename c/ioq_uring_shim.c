@@ -3,6 +3,7 @@
 #include "ioq_uring_shim.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <liburing.h>
@@ -508,4 +509,26 @@ void ioq_sleep_ms(int ms) {
     ts.tv_sec = ms / 1000;
     ts.tv_nsec = (long)(ms % 1000) * 1000000L;
     nanosleep(&ts, NULL);
+}
+
+int ioq_count_open_fds(void) {
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) {
+        return -errno;
+    }
+    int dfd = dirfd(d);
+    int count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
+            continue;
+        }
+        int fd = atoi(ent->d_name);
+        if (fd == dfd) {
+            continue;
+        }
+        count++;
+    }
+    closedir(d);
+    return count;
 }

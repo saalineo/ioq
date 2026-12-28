@@ -160,6 +160,7 @@ void ioq_reset_sigint(void);
 int ioq_send_sigint_self(void);
 int ioq_poll_rw(int fd, int events, int timeout_ms);
 void ioq_sleep_ms(int ms);
+int ioq_count_open_fds(void);
 
 #ifdef __cplusplus
 }
