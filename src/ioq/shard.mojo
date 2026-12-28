@@ -487,7 +487,21 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
             self.register_op_task(tok, task_id)
         return tok
 
+    def cancel(mut self, token: OpToken) raises -> Bool:
+        """Request cancellation of an in-flight operation."""
+        return self.backend.cancel(token)
+
     # --- Timers ---
+
+    def after(
+        mut self,
+        duration_ns: UInt64,
+        callback: TimerCallback,
+    ) -> UInt64:
+        """Schedule a timer to fire after `duration_ns` nanoseconds with `callback`."""
+        return self._timers.schedule_after(
+            self.now_ns(), duration_ns, OpToken(0), callback
+        )
 
     def now_ns(self) -> UInt64:
         return self.backend.now_ns()

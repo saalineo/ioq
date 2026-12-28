@@ -301,6 +301,11 @@ trait Backend:
         _ = mode
         raise Error("Backend.sync not implemented")
 
+    def cancel(mut self, token: OpToken) raises -> Bool:
+        """Request cancellation of an in-flight operation."""
+        _ = token
+        return False
+
     def submit(mut self) raises -> Int: ...
 
     def poll(mut self, mut events: List[Event], max_events: Int) raises -> Int: ...

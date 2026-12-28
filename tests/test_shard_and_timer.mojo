@@ -249,6 +249,76 @@ def test_shard_completion_budget_and_untaken_chunk_reclaim() raises:
     shard^.close()
 
 
+def test_shard_after_and_timeout_cancel_patterns() raises:
+    var sim = SimBackend(
+        capacity=16,
+        num_leases=4,
+        lease_size=64,
+        num_recv_chunks=4,
+        recv_chunk_size=64,
+        seed=0xCAFE,
+        max_delay=2,
+    )
+    var shard = Shard(sim^, num_buffers=4, buffer_size=64)
+
+    # Pattern 1: Timer cancelled before firing -> never fires, no dangling state
+    var tid_cancel = shard.after(UInt64(5_000), _on_timer_cb)
+    assert_equal(shard.timer_count(), 1)
+    assert_true(shard.cancel_timer(tid_cancel))
+    assert_false(shard.cancel_timer(tid_cancel))
+    assert_equal(shard.timer_count(), 0)
+
+    var st0 = shard.tick()
+    assert_equal(st0.timers_fired, 0)
+
+    # Pattern 2: Shard.after(duration_ns, callback) computes timeout_ns = max(0, dl - now)
+    var tid_after = shard.after(UInt64(250), _on_timer_cb)
+    assert_equal(shard.timer_count(), 1)
+    var st1 = shard.tick()
+    assert_equal(st1.wait_timeout_ns, UInt64(250))
+    assert_equal(st1.timers_fired, 1)
+    assert_false(shard.cancel_timer(tid_after))
+
+    # Pattern 3: Timer fires -> cancels an in-flight socket op without dangling state
+    var sim2 = SimBackend(
+        capacity=16,
+        num_leases=4,
+        lease_size=64,
+        num_recv_chunks=32,
+        recv_chunk_size=64,
+        seed=0xCAFE,
+        max_delay=5,
+    )
+    var shard2 = Shard(sim2^, num_buffers=4, buffer_size=64)
+    var sock_tok = shard2.backend.receive_stream(Int32(42))
+    shard2.register_op_task(sock_tok, UInt64(900))
+    var tid_timeout = shard2.after(UInt64(1), _on_timer_cb)
+    assert_equal(shard2.timer_count(), 1)
+
+    # Advance ticks until timer fires while socket op is in flight
+    var fired_total = 0
+    for _ in range(8):
+        var st2 = shard2.tick()
+        fired_total += st2.timers_fired
+        if fired_total > 0:
+            break
+    assert_equal(fired_total, 1)
+    assert_equal(shard2.timer_count(), 0)
+    assert_false(shard2.cancel_timer(tid_timeout))
+
+    # Cancel the in-flight socket op and drain all completions cleanly
+    assert_true(shard2.cancel(sock_tok))
+    for _ in range(16):
+        if shard2.backend.active_ops() == 0 and shard2.pending_events() == 0:
+            break
+        _ = shard2.tick()
+
+    assert_equal(shard2.backend.active_ops(), 0)
+    assert_equal(shard2.timer_count(), 0)
+    shard2^.close()
+    shard^.close()
+
+
 def main() raises:
     test_timer_queue_min_heap_and_cancel()
     print("[PASS] TimerQueue min-heap ordering, pop_expired, and cancel")
@@ -258,3 +328,5 @@ def main() raises:
     print("[PASS] Shard 4-step tick I/O completion and timer wakeup")
     test_shard_completion_budget_and_untaken_chunk_reclaim()
     print("[PASS] Shard completion budget and untaken RecvChunk reclamation")
+    test_shard_after_and_timeout_cancel_patterns()
+    print("[PASS] Shard.after(duration_ns, callback), cancel_timer, and socket timeout cancel")
