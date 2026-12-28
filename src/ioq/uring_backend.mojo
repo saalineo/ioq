@@ -39,6 +39,7 @@ from src.sys.liburing import (
     uring_get_sqe,
     uring_peek_batch_cqe,
     uring_prep_read_fixed,
+    uring_prep_write_fixed,
     uring_queue_exit,
     uring_register_buffers,
     uring_sqe_set_data64,
@@ -700,12 +701,16 @@ struct UringBackend(Backend, Movable):
         length: UInt32,
         offset: UInt64,
     ) raises -> OpToken:
+        """Submit `IORING_OP_READ_FIXED` at explicit file `offset` using `lease.index`."""
         if self._shutting_down:
             self._leases.release(lease^)
             raise Error("UringBackend is shutting down: read rejected")
         if not self._ops.has_capacity():
             self._leases.release(lease^)
             raise Error("UringBackend OpTable capacity exhausted")
+        if Int(length) > lease.capacity:
+            self._leases.release(lease^)
+            raise Error("UringBackend.read: length exceeds lease capacity")
         var sqe: Pointer[IoUringSqe, MutAnyOrigin]
         try:
             sqe = self.get_sqe_or_submit()
@@ -723,6 +728,50 @@ struct UringBackend(Backend, Movable):
             )
         )
         uring_prep_read_fixed(
+            sqe,
+            fd,
+            buf_ptr,
+            length,
+            offset,
+            Int32(l_idx),
+        )
+        uring_sqe_set_data64(sqe, tok.raw)
+        return tok
+
+    def write(
+        mut self,
+        fd: Int32,
+        var lease: Lease,
+        length: UInt32,
+        offset: UInt64,
+    ) raises -> OpToken:
+        """Submit `IORING_OP_WRITE_FIXED` at explicit file `offset` using `lease.index`."""
+        if self._shutting_down:
+            self._leases.release(lease^)
+            raise Error("UringBackend is shutting down: write rejected")
+        if not self._ops.has_capacity():
+            self._leases.release(lease^)
+            raise Error("UringBackend OpTable capacity exhausted")
+        if Int(length) > lease.capacity:
+            self._leases.release(lease^)
+            raise Error("UringBackend.write: length exceeds lease capacity")
+        var sqe: Pointer[IoUringSqe, MutAnyOrigin]
+        try:
+            sqe = self.get_sqe_or_submit()
+        except err:
+            self._leases.release(lease^)
+            raise err^
+
+        var l_idx = lease.index
+        var tok = self._ops.allocate(OpKind.WRITE_FIXED, lease^, UInt32(0), length)
+        var buf_ptr = OpaquePointer[ImmAnyOrigin](
+            unsafe_from_address=Int(
+                self._leases._storage.unsafe_ptr().unsafe_offset(
+                    Int(l_idx) * self._leases.lease_size()
+                )
+            )
+        )
+        uring_prep_write_fixed(
             sqe,
             fd,
             buf_ptr,

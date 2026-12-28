@@ -1,3 +1,4 @@
+from std.ffi import c_int, external_call
 from std.memory import OpaquePointer, Pointer
 from std.testing import assert_equal, assert_false, assert_true
 from src.ioq import (
@@ -36,6 +37,8 @@ from src.sys.liburing import (
     shim_prep_recv_multishot,
     shim_prep_send,
     shim_sock_nonblock_cloexec,
+    uring_prep_read_fixed,
+    uring_prep_write_fixed,
     uring_sqe_set_data64,
 )
 
@@ -353,6 +356,144 @@ def test_cancel_all_sqe_and_monotonic_clock() raises:
     assert_equal(sqe_all.user_data, cancel_ud)
 
 
+def test_read_write_fixed_sqe_prep() raises:
+    var sqe_r = IoUringSqe()
+    var r_ptr = Pointer(to=sqe_r)
+    var buf_r = OpaquePointer[MutAnyOrigin](unsafe_from_address=0x1000_2000)
+    uring_prep_read_fixed(
+        r_ptr, Int32(7), buf_r, UInt32(512), UInt64(4096), Int32(3)
+    )
+    uring_sqe_set_data64(r_ptr, UInt64(0x1111))
+    # IORING_OP_READ_FIXED == 4
+    assert_equal(sqe_r.opcode, UInt8(4))
+    assert_equal(sqe_r.fd, Int32(7))
+    assert_equal(sqe_r.addr_or_splice, UInt64(0x1000_2000))
+    assert_equal(sqe_r.len, UInt32(512))
+    assert_equal(sqe_r.off_or_addr2, UInt64(4096))
+    assert_equal(sqe_r.buf_index, UInt16(3))
+    assert_equal(sqe_r.user_data, UInt64(0x1111))
+
+    var sqe_w = IoUringSqe()
+    var w_ptr = Pointer(to=sqe_w)
+    var buf_w = OpaquePointer[ImmAnyOrigin](unsafe_from_address=0x2000_3000)
+    uring_prep_write_fixed(
+        w_ptr, Int32(9), buf_w, UInt32(256), UInt64(8192), Int32(5)
+    )
+    uring_sqe_set_data64(w_ptr, UInt64(0x2222))
+    # IORING_OP_WRITE_FIXED == 5
+    assert_equal(sqe_w.opcode, UInt8(5))
+    assert_equal(sqe_w.fd, Int32(9))
+    assert_equal(sqe_w.addr_or_splice, UInt64(0x2000_3000))
+    assert_equal(sqe_w.len, UInt32(256))
+    assert_equal(sqe_w.off_or_addr2, UInt64(8192))
+    assert_equal(sqe_w.buf_index, UInt16(5))
+    assert_equal(sqe_w.user_data, UInt64(0x2222))
+
+
+def test_uring_backend_file_read_write_fixed() raises:
+    try:
+        var ub = UringBackend(
+            sq_entries=256,
+            op_capacity=64,
+            num_leases=8,
+            lease_size=4096,
+        )
+        var path = String("/tmp/ioq_test_rw_fixed.bin\0")
+        var path_c = path.unsafe_ptr()
+        # O_RDWR (2) | O_CREAT (0x40) | O_TRUNC (0x200) = 0x242
+        var fd = external_call["open", c_int](
+            path_c, c_int(0x242), c_int(0o644)
+        )
+        assert_true(fd >= 0)
+
+        # Write 64 bytes at offset 0 and 64 bytes at offset 128
+        var l_w0 = ub.acquire_lease()._unsafe_take_element()
+        var s_w0 = ub.lease_bytes(l_w0)
+        for i in range(64):
+            s_w0[i] = UInt8((i * 3 + 7) & 0xFF)
+        var tok_w0 = ub.write(Int32(fd), l_w0^, UInt32(64), UInt64(0))
+
+        var l_w1 = ub.acquire_lease()._unsafe_take_element()
+        var s_w1 = ub.lease_bytes(l_w1)
+        for i in range(64):
+            s_w1[i] = UInt8((i * 5 + 19) & 0xFF)
+        var tok_w1 = ub.write(Int32(fd), l_w1^, UInt32(64), UInt64(128))
+
+        var events = List[Event]()
+        var done_w = 0
+        while done_w < 2:
+            _ = ub.wait(events, UInt64(1_000_000_000), 64)
+            for i in range(len(events)):
+                var ev = events[i].copy()
+                if ev.token == tok_w0 or ev.token == tok_w1:
+                    assert_equal(ev.err, 0)
+                    assert_equal(ev.res, 64)
+                    done_w += 1
+            events.clear()
+
+        var ret_w0 = ub.take_lease(tok_w0)
+        var ret_w1 = ub.take_lease(tok_w1)
+        ub.release_lease(ret_w0^)
+        ub.release_lease(ret_w1^)
+
+        # Read back out-of-order (offset 128 first, then offset 0) + EOF read at offset 4096
+        var l_r1 = ub.acquire_lease()._unsafe_take_element()
+        var tok_r1 = ub.read(Int32(fd), l_r1^, UInt32(64), UInt64(128))
+
+        var l_r0 = ub.acquire_lease()._unsafe_take_element()
+        var tok_r0 = ub.read(Int32(fd), l_r0^, UInt32(64), UInt64(0))
+
+        var l_eof = ub.acquire_lease()._unsafe_take_element()
+        var tok_eof = ub.read(Int32(fd), l_eof^, UInt32(64), UInt64(4096))
+
+        var done_r = 0
+        while done_r < 3:
+            _ = ub.wait(events, UInt64(1_000_000_000), 64)
+            for i in range(len(events)):
+                var ev = events[i].copy()
+                if ev.token == tok_r0 or ev.token == tok_r1:
+                    assert_equal(ev.err, 0)
+                    assert_equal(ev.res, 64)
+                    done_r += 1
+                elif ev.token == tok_eof:
+                    assert_equal(ev.err, 0)
+                    assert_equal(ev.res, 0)
+                    done_r += 1
+            events.clear()
+
+        var ret_r1 = ub.take_lease(tok_r1)
+        var d1 = ub.lease_bytes(ret_r1)
+        var ok1 = True
+        for i in range(64):
+            if d1[i] != UInt8((i * 5 + 19) & 0xFF):
+                ok1 = False
+        ub.release_lease(ret_r1^)
+        assert_true(ok1)
+
+        var ret_r0 = ub.take_lease(tok_r0)
+        var d0 = ub.lease_bytes(ret_r0)
+        var ok0 = True
+        for i in range(64):
+            if d0[i] != UInt8((i * 3 + 7) & 0xFF):
+                ok0 = False
+        ub.release_lease(ret_r0^)
+        assert_true(ok0)
+
+        var ret_eof = ub.take_lease(tok_eof)
+        ub.release_lease(ret_eof^)
+
+        _ = external_call["close", c_int](fd)
+        _ = external_call["unlink", c_int](path_c)
+
+        assert_true(ub.shutdown(UInt64(100_000_000)))
+        ub^.close()
+        print("[PASS] UringBackend read_fixed/write_fixed explicit offsets + EOF")
+    except err:
+        var msg = String(err)
+        assert_true(_contains(msg, "kernel >= 6.1"))
+        print("[PASS] UringBackend file read/write skipped on restricted environment:", msg)
+
+
 def test_uring_backend_wait_and_shutdown() raises:
     try:
         var ub = UringBackend(
@@ -400,5 +541,8 @@ def main() raises:
     print("[PASS] CQE -errno -> IoqError mapping")
     test_cancel_all_sqe_and_monotonic_clock()
     print("[PASS] IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL SQE prep and monotonic clock")
+    test_read_write_fixed_sqe_prep()
+    print("[PASS] read_fixed and write_fixed SQE prep")
     test_uring_backend_init_and_teardown()
+    test_uring_backend_file_read_write_fixed()
     test_uring_backend_wait_and_shutdown()

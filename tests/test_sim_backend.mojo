@@ -43,6 +43,17 @@ def _read_via_backend_trait[
     return backend.read(Int32(8), lease^, length, offset)
 
 
+def _write_via_backend_trait[
+    B: Backend
+](
+    mut backend: B,
+    var lease: Lease,
+    length: UInt32,
+    offset: UInt64,
+) raises -> OpToken:
+    return backend.write(Int32(8), lease^, length, offset)
+
+
 def _run_trait_and_lease_roundtrip() -> Tuple[Int, Int, Int, Int, Int, Bool]:
     var sim = SimBackend(
         capacity=8,
@@ -98,25 +109,33 @@ def test_backend_trait_and_lease_ownership() raises:
     assert_true(r[5])
 
     # Also test generic [B: Backend] dispatch
-    var sim = SimBackend(capacity=4, num_leases=2, lease_size=64, seed=42)
+    var sim = SimBackend(capacity=4, num_leases=3, lease_size=64, seed=42)
     var l1 = _take_lease_opt(sim.acquire_lease())
     var t1 = _submit_via_backend_trait(sim, l1^, UInt32(32))
     var l2 = _take_lease_opt(sim.acquire_lease())
     var t2 = _read_via_backend_trait(sim, l2^, UInt32(32), UInt64(16))
+    var l3 = _take_lease_opt(sim.acquire_lease())
+    var t3 = _write_via_backend_trait(sim, l3^, UInt32(32), UInt64(48))
     var sub = sim.submit()
-    assert_equal(sub, 2)
+    assert_equal(sub, 3)
 
     var events = List[Event]()
     while True:
         _ = sim.poll(events, 8)
-        if sim.is_op_completed(t1) and sim.is_op_completed(t2):
+        if (
+            sim.is_op_completed(t1)
+            and sim.is_op_completed(t2)
+            and sim.is_op_completed(t3)
+        ):
             break
 
     var rec1 = sim.take_lease(t1)
     var rec2 = sim.take_lease(t2)
+    var rec3 = sim.take_lease(t3)
     sim.release_lease(rec1^)
     sim.release_lease(rec2^)
-    assert_equal(sim.available_leases(), 2)
+    sim.release_lease(rec3^)
+    assert_equal(sim.available_leases(), 3)
     assert_equal(sim.free_ops(), 4)
 
 

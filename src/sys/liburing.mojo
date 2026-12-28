@@ -565,6 +565,19 @@ def uring_prep_read_fixed(
     )
 
 
+def uring_prep_write_fixed(
+    sqe: Pointer[IoUringSqe, MutAnyOrigin],
+    fd: Int32,
+    buf: OpaquePointer[ImmAnyOrigin],
+    nbytes: UInt32,
+    offset: UInt64,
+    buf_index: Int32,
+):
+    external_call["io_uring_prep_write_fixed", NoneType](
+        sqe, c_int(fd), buf, c_uint(nbytes), offset, c_int(buf_index)
+    )
+
+
 def uring_sqe_set_data64(
     sqe: Pointer[IoUringSqe, MutAnyOrigin], data: UInt64
 ):

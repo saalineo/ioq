@@ -458,6 +458,22 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
             self.register_op_task(tok, task_id)
         return tok
 
+    def submit_write(
+        mut self,
+        fd: Int32,
+        var lease: Lease,
+        length: UInt32,
+        offset: UInt64,
+        task_id: UInt64 = 0,
+    ) raises -> OpToken:
+        if self.shutting_down:
+            self.return_lease(lease^)
+            raise Error("Shard is shutting down: new submissions rejected")
+        var tok = self.backend.write(fd, lease^, length, offset)
+        if task_id != 0:
+            self.register_op_task(tok, task_id)
+        return tok
+
     # --- Timers ---
 
     def now_ns(self) -> UInt64:

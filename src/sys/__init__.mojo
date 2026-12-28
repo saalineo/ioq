@@ -16,6 +16,7 @@ from src.sys.liburing import (
     uring_get_sqe,
     uring_prep_nop,
     uring_prep_read_fixed,
+    uring_prep_write_fixed,
     uring_sqe_set_data64,
     uring_cqe_get_data64,
     uring_submit,

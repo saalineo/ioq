@@ -250,6 +250,20 @@ trait Backend:
         offset: UInt64,
     ) raises -> OpToken: ...
 
+    def write(
+        mut self,
+        fd: Int32,
+        var lease: Lease,
+        length: UInt32,
+        offset: UInt64,
+    ) raises -> OpToken:
+        """Submit a file write at explicit offset taking linear ownership of lease."""
+        _ = fd
+        _ = length
+        _ = offset
+        self.release_lease(lease^)
+        raise Error("Backend.write not implemented")
+
     def submit(mut self) raises -> Int: ...
 
     def poll(mut self, mut events: List[Event], max_events: Int) raises -> Int: ...
