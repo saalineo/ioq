@@ -816,10 +816,12 @@ struct SimBackend(Backend, Movable):
         length: UInt32,
         allow_eof_short: Bool,
         alt_err: Int32,
+        buf_offset: UInt32 = 0,
     ) -> OpToken:
         self._ensure_capacity(op_name)
-        var eff_len = self._effective_len(length, lease.capacity)
-        var tok = self._ops.allocate(kind, lease^, UInt32(0), length)
+        var avail = lease.capacity - Int(buf_offset)
+        var eff_len = self._effective_len(length, avail if avail > 0 else 0)
+        var tok = self._ops.allocate(kind, lease^, buf_offset, length)
         self._unsubmitted_ops += 1
 
         var t = self._clock + self._rand_delay()
@@ -889,6 +891,19 @@ struct SimBackend(Backend, Movable):
             "read", OpKind.READ, lease^, length, True, _SIM_ERR_BAD_FD
         )
 
+    def read(
+        mut self,
+        fd: Int32,
+        var lease: Lease,
+        length: UInt32,
+        offset: UInt64,
+        buf_offset: UInt32,
+    ) -> OpToken:
+        """Submit a simulated `READ` at `buf_offset` consuming linear `Lease` ownership."""
+        return self._schedule_rw(
+            "read", OpKind.READ, lease^, length, True, _SIM_ERR_BAD_FD, buf_offset
+        )
+
     def write(
         mut self,
         fd: Int32,
@@ -899,6 +914,25 @@ struct SimBackend(Backend, Movable):
         """Submit a simulated `WRITE` consuming linear `Lease` ownership."""
         return self._schedule_rw(
             "write", OpKind.WRITE, lease^, length, False, _SIM_ERR_INVALID_ARG
+        )
+
+    def write(
+        mut self,
+        fd: Int32,
+        var lease: Lease,
+        length: UInt32,
+        offset: UInt64,
+        buf_offset: UInt32,
+    ) -> OpToken:
+        """Submit a simulated `WRITE` at `buf_offset` consuming linear `Lease` ownership."""
+        return self._schedule_rw(
+            "write",
+            OpKind.WRITE,
+            lease^,
+            length,
+            False,
+            _SIM_ERR_INVALID_ARG,
+            buf_offset,
         )
 
     def sync(mut self, fd: Int32, mode: SyncMode = SyncMode.FULL) -> OpToken:

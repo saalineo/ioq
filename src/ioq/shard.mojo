@@ -449,11 +449,12 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
         length: UInt32,
         offset: UInt64,
         task_id: UInt64 = 0,
+        buf_offset: UInt32 = 0,
     ) raises -> OpToken:
         if self.shutting_down:
             self.return_lease(lease^)
             raise Error("Shard is shutting down: new submissions rejected")
-        var tok = self.backend.read(fd, lease^, length, offset)
+        var tok = self.backend.read(fd, lease^, length, offset, buf_offset)
         if task_id != 0:
             self.register_op_task(tok, task_id)
         return tok
@@ -465,11 +466,12 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
         length: UInt32,
         offset: UInt64,
         task_id: UInt64 = 0,
+        buf_offset: UInt32 = 0,
     ) raises -> OpToken:
         if self.shutting_down:
             self.return_lease(lease^)
             raise Error("Shard is shutting down: new submissions rejected")
-        var tok = self.backend.write(fd, lease^, length, offset)
+        var tok = self.backend.write(fd, lease^, length, offset, buf_offset)
         if task_id != 0:
             self.register_op_task(tok, task_id)
         return tok

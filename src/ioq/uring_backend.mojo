@@ -299,6 +299,11 @@ struct ProvidedBufRing(Movable):
         self._slab = None
         self._tracker.free_pool()
 
+    def detach_without_free(mut self):
+        """Detach buffer pointers without freeing when uncancelled ops remain."""
+        self._br = None
+        self._slab = None
+
     def __deinit__(deinit self):
         Self._free_allocs(self._br, self._slab)
 
@@ -770,15 +775,26 @@ struct UringBackend(Backend, Movable):
         offset: UInt64,
     ) raises -> OpToken:
         """Submit `IORING_OP_READ_FIXED` at explicit file `offset` using `lease.index`."""
+        return self.read(fd, lease^, length, offset, UInt32(0))
+
+    def read(
+        mut self,
+        fd: Int32,
+        var lease: Lease,
+        length: UInt32,
+        offset: UInt64,
+        buf_offset: UInt32,
+    ) raises -> OpToken:
+        """Submit `IORING_OP_READ_FIXED` at explicit file `offset` and `buf_offset` in `lease`."""
         if self._shutting_down:
             self._leases.release(lease^)
             raise Error("UringBackend is shutting down: read rejected")
         if not self._ops.has_capacity():
             self._leases.release(lease^)
             raise Error("UringBackend OpTable capacity exhausted")
-        if Int(length) > lease.capacity:
+        if Int(buf_offset) + Int(length) > lease.capacity:
             self._leases.release(lease^)
-            raise Error("UringBackend.read: length exceeds lease capacity")
+            raise Error("UringBackend.read: offset + length exceeds lease capacity")
         var sqe: Pointer[IoUringSqe, MutAnyOrigin]
         try:
             sqe = self.get_sqe_or_submit()
@@ -787,11 +803,13 @@ struct UringBackend(Backend, Movable):
             raise err^
 
         var l_idx = lease.index
-        var tok = self._ops.allocate(OpKind.READ_FIXED, lease^, UInt32(0), length)
+        var tok = self._ops.allocate(
+            OpKind.READ_FIXED, lease^, buf_offset, length
+        )
         var buf_ptr = OpaquePointer[MutAnyOrigin](
             unsafe_from_address=Int(
                 self._leases._storage.unsafe_ptr().unsafe_offset(
-                    Int(l_idx) * self._leases.lease_size()
+                    Int(l_idx) * self._leases.lease_size() + Int(buf_offset)
                 )
             )
         )
@@ -816,15 +834,26 @@ struct UringBackend(Backend, Movable):
         offset: UInt64,
     ) raises -> OpToken:
         """Submit `IORING_OP_WRITE_FIXED` at explicit file `offset` using `lease.index`."""
+        return self.write(fd, lease^, length, offset, UInt32(0))
+
+    def write(
+        mut self,
+        fd: Int32,
+        var lease: Lease,
+        length: UInt32,
+        offset: UInt64,
+        buf_offset: UInt32,
+    ) raises -> OpToken:
+        """Submit `IORING_OP_WRITE_FIXED` at explicit file `offset` and `buf_offset` in `lease`."""
         if self._shutting_down:
             self._leases.release(lease^)
             raise Error("UringBackend is shutting down: write rejected")
         if not self._ops.has_capacity():
             self._leases.release(lease^)
             raise Error("UringBackend OpTable capacity exhausted")
-        if Int(length) > lease.capacity:
+        if Int(buf_offset) + Int(length) > lease.capacity:
             self._leases.release(lease^)
-            raise Error("UringBackend.write: length exceeds lease capacity")
+            raise Error("UringBackend.write: offset + length exceeds lease capacity")
         var sqe: Pointer[IoUringSqe, MutAnyOrigin]
         try:
             sqe = self.get_sqe_or_submit()
@@ -833,11 +862,13 @@ struct UringBackend(Backend, Movable):
             raise err^
 
         var l_idx = lease.index
-        var tok = self._ops.allocate(OpKind.WRITE_FIXED, lease^, UInt32(0), length)
+        var tok = self._ops.allocate(
+            OpKind.WRITE_FIXED, lease^, buf_offset, length
+        )
         var buf_ptr = OpaquePointer[ImmAnyOrigin](
             unsafe_from_address=Int(
                 self._leases._storage.unsafe_ptr().unsafe_offset(
-                    Int(l_idx) * self._leases.lease_size()
+                    Int(l_idx) * self._leases.lease_size() + Int(buf_offset)
                 )
             )
         )
@@ -1179,21 +1210,27 @@ struct UringBackend(Backend, Movable):
             ring_free(raw)
 
     def __deinit__(deinit self):
+        var in_flight = self._ops.in_flight_count()
+        if in_flight > 0:
+            self._buf_ring.detach_without_free()
         Self._teardown_ring(
             self._ring,
             self._initialized,
             self._buffers_registered,
             self._buf_ring.is_registered(),
             self._buf_ring.bgid(),
-            self._ops.in_flight_count(),
+            in_flight,
         )
 
     def close(deinit self):
+        var in_flight = self._ops.in_flight_count()
+        if in_flight > 0:
+            self._buf_ring.detach_without_free()
         Self._teardown_ring(
             self._ring,
             self._initialized,
             self._buffers_registered,
             self._buf_ring.is_registered(),
             self._buf_ring.bgid(),
-            self._ops.in_flight_count(),
+            in_flight,
         )

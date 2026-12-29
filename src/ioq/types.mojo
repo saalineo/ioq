@@ -277,6 +277,18 @@ trait Backend:
         offset: UInt64,
     ) raises -> OpToken: ...
 
+    def read(
+        mut self,
+        fd: Int32,
+        var lease: Lease,
+        length: UInt32,
+        offset: UInt64,
+        buf_offset: UInt32,
+    ) raises -> OpToken:
+        """Submit a file read at explicit file offset and buf_offset in lease."""
+        _ = buf_offset
+        return self.read(fd, lease^, length, offset)
+
     def write(
         mut self,
         fd: Int32,
@@ -290,6 +302,18 @@ trait Backend:
         _ = offset
         self.release_lease(lease^)
         raise Error("Backend.write not implemented")
+
+    def write(
+        mut self,
+        fd: Int32,
+        var lease: Lease,
+        length: UInt32,
+        offset: UInt64,
+        buf_offset: UInt32,
+    ) raises -> OpToken:
+        """Submit a file write at explicit file offset and buf_offset in lease."""
+        _ = buf_offset
+        return self.write(fd, lease^, length, offset)
 
     def sync(
         mut self,
