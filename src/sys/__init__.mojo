@@ -34,3 +34,20 @@ from src.sys.liburing import (
     shim_fadvise_dontneed,
     shim_count_task_threads,
 )
+from src.sys.pthread import (
+    PthreadFn,
+    cpu_count,
+    current_cpu,
+    shim_cpu_count,
+    shim_current_cpu,
+    shim_thread_is_pinned_to,
+    shim_thread_join,
+    shim_thread_set_affinity,
+    shim_thread_spawn,
+    shim_thread_spawn_pinned,
+    thread_is_pinned_to,
+    thread_join,
+    thread_set_affinity,
+    thread_spawn,
+    thread_spawn_pinned,
+)

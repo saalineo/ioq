@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "ioq_uring_shim.h"
@@ -10,7 +11,10 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -562,4 +566,134 @@ int ioq_count_task_threads(void) {
     }
     closedir(d);
     return count;
+}
+
+typedef struct ioq_spawn_ctx {
+    void *(*fn)(void *);
+    void *arg;
+    int core_id;
+} ioq_spawn_ctx_t;
+
+static void *ioq_pinned_trampoline(void *raw_ctx) {
+    ioq_spawn_ctx_t *ctx = (ioq_spawn_ctx_t *)raw_ctx;
+    void *(*fn)(void *) = ctx->fn;
+    void *arg = ctx->arg;
+    int core_id = ctx->core_id;
+    free(ctx);
+
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(core_id, &cpuset);
+    int rc = pthread_setaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
+    if (rc != 0) {
+        fprintf(
+            stderr,
+            "ioq_pinned_trampoline: pthread_setaffinity_np(core=%d) failed: %d\n",
+            core_id,
+            rc
+        );
+        abort();
+    }
+
+    return fn(arg);
+}
+
+int ioq_cpu_count(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) {
+        return errno != 0 ? -errno : -EINVAL;
+    }
+    return (int)n;
+}
+
+int ioq_current_cpu(void) {
+    int cpu = sched_getcpu();
+    if (cpu < 0) {
+        return -errno;
+    }
+    return cpu;
+}
+
+int ioq_thread_set_affinity(int core_id) {
+    if (core_id < 0 || core_id >= CPU_SETSIZE) {
+        return -EINVAL;
+    }
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(core_id, &cpuset);
+    int rc = pthread_setaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
+    return rc == 0 ? 0 : -rc;
+}
+
+int ioq_thread_is_pinned_to(int core_id) {
+    if (core_id < 0 || core_id >= CPU_SETSIZE) {
+        return -EINVAL;
+    }
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    int rc = pthread_getaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
+    if (rc != 0) {
+        return -rc;
+    }
+    return (CPU_COUNT(&cpuset) == 1 && CPU_ISSET(core_id, &cpuset)) ? 1 : 0;
+}
+
+int ioq_thread_spawn(void *(*fn)(void *), void *arg, uint64_t *out_tid) {
+    if (!fn || !out_tid) {
+        return -EINVAL;
+    }
+    pthread_t tid = 0;
+    int rc = pthread_create(&tid, NULL, fn, arg);
+    if (rc != 0) {
+        return -rc;
+    }
+    *out_tid = (uint64_t)tid;
+    return 0;
+}
+
+uint64_t ioq_thread_spawn_pinned(void *(*fn)(void *), void *arg, int core_id) {
+    if (!fn || core_id < 0 || core_id >= CPU_SETSIZE) {
+        return 0;
+    }
+    ioq_spawn_ctx_t *ctx = (ioq_spawn_ctx_t *)malloc(sizeof(ioq_spawn_ctx_t));
+    if (!ctx) {
+        return 0;
+    }
+    ctx->fn = fn;
+    ctx->arg = arg;
+    ctx->core_id = core_id;
+
+    pthread_attr_t attr;
+    int rc = pthread_attr_init(&attr);
+    if (rc != 0) {
+        free(ctx);
+        return 0;
+    }
+
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(core_id, &cpuset);
+    rc = pthread_attr_setaffinity_np(&attr, sizeof(cpuset), &cpuset);
+    if (rc != 0) {
+        pthread_attr_destroy(&attr);
+        free(ctx);
+        return 0;
+    }
+
+    pthread_t tid = 0;
+    rc = pthread_create(&tid, &attr, ioq_pinned_trampoline, ctx);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        free(ctx);
+        return 0;
+    }
+    return (uint64_t)tid;
+}
+
+int ioq_thread_join(uint64_t tid, void **out_ret) {
+    if (tid == 0) {
+        return -EINVAL;
+    }
+    int rc = pthread_join((pthread_t)tid, out_ret);
+    return rc == 0 ? 0 : -rc;
 }

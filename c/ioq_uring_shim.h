@@ -171,6 +171,15 @@ int ioq_register_iowq_max_workers(
 int ioq_fadvise_dontneed(int fd, off_t offset, off_t len);
 int ioq_count_task_threads(void);
 
+/* Pthread & CPU affinity helpers */
+int ioq_cpu_count(void);
+int ioq_current_cpu(void);
+int ioq_thread_set_affinity(int core_id);
+int ioq_thread_is_pinned_to(int core_id);
+int ioq_thread_spawn(void *(*fn)(void *), void *arg, uint64_t *out_tid);
+uint64_t ioq_thread_spawn_pinned(void *(*fn)(void *), void *arg, int core_id);
+int ioq_thread_join(uint64_t tid, void **out_ret);
+
 #ifdef __cplusplus
 }
 #endif
