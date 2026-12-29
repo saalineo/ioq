@@ -90,6 +90,7 @@ struct OpKind(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
     comptime READ_FIXED = OpKind(13)
     comptime WRITE_FIXED = OpKind(14)
     comptime SYNC = OpKind(15)
+    comptime MSG_RING = OpKind(16)
 
     def __init__(out self, code: UInt8):
         self.code = code
@@ -130,6 +131,8 @@ struct OpKind(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
             return "WRITE_FIXED"
         if self.code == Self.SYNC.code:
             return "SYNC"
+        if self.code == Self.MSG_RING.code:
+            return "MSG_RING"
         return "UNKNOWN"
 
     def write_to(self, mut writer: Some[Writer]):
@@ -407,3 +410,17 @@ trait Backend:
     def free_pools(mut self):
         """Free backend buffer pools during clean shutdown."""
         pass
+
+    def ring_fd(self) -> Int32:
+        """Return the underlying io_uring file descriptor, or `-1` if unavailable."""
+        return -1
+
+    def send_msg(
+        mut self,
+        target_ring_fd: Int32,
+        payload_len: UInt32,
+        gen_or_src_shard: UInt32,
+        tag: UInt32,
+    ) raises -> OpToken:
+        """Submit a cross-shard `IORING_OP_MSG_RING` notification."""
+        raise Error("Backend.send_msg not implemented")

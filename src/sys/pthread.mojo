@@ -1,4 +1,4 @@
-from std.ffi import c_int, external_call
+from std.ffi import c_int, c_uint, external_call
 from std.memory import OpaquePointer
 
 
@@ -132,3 +132,48 @@ def thread_join(tid: UInt64) raises -> Optional[OpaquePointer[MutAnyOrigin]]:
     if ret_addr == 0:
         return None
     return OpaquePointer[MutAnyOrigin](unsafe_from_address=ret_addr)
+
+
+def shim_barrier_alloc(
+    count: UInt32,
+) -> Optional[OpaquePointer[MutUntrackedOrigin]]:
+    return external_call[
+        "ioq_barrier_alloc", Optional[OpaquePointer[MutUntrackedOrigin]]
+    ](c_uint(count))
+
+
+def shim_barrier_free(barrier: OpaquePointer[MutUntrackedOrigin]):
+    external_call["ioq_barrier_free", NoneType](barrier)
+
+
+def shim_barrier_wait(barrier: OpaquePointer[MutAnyOrigin]) -> Int32:
+    return external_call["ioq_barrier_wait", c_int](barrier)
+
+
+struct StartupBarrier(Movable):
+    """POSIX `pthread_barrier_t` wrapper for synchronizing shard startup."""
+
+    var _ptr: Optional[OpaquePointer[MutUntrackedOrigin]]
+
+    def __init__(out self, count: Int) raises:
+        if count <= 0:
+            raise Error("StartupBarrier count must be positive")
+        var p = shim_barrier_alloc(UInt32(count))
+        if not p:
+            raise Error("ioq_barrier_alloc failed")
+        self._ptr = p
+
+    def wait(self) raises -> Bool:
+        """Block until `count` threads reach the barrier. Returns True on one thread."""
+        if not self._ptr:
+            raise Error("StartupBarrier is uninitialized")
+        var rc = shim_barrier_wait(
+            self._ptr.unsafe_value().unsafe_origin_cast[MutAnyOrigin]()
+        )
+        if rc < 0:
+            raise Error("pthread_barrier_wait failed with errno " + String(rc))
+        return rc == 1
+
+    def __deinit__(deinit self):
+        if self._ptr:
+            shim_barrier_free(self._ptr.unsafe_value())

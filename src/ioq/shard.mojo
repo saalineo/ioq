@@ -1,6 +1,8 @@
 from src.ioq.lease_pool import LeasePool
+from src.ioq.msg_ring import CrossShardMsg, MsgHandler, ShardRingDirectory
 from src.ioq.sim_backend import SimBackend
 from src.ioq.timer import TimerCallback, TimerEntry, TimerQueue
+from src.ioq.token import TokenCodec
 from src.ioq.types import Backend, Event, Lease, OpToken, RecvChunk, SyncMode
 
 
@@ -13,6 +15,10 @@ def _noop_task_cb(task_id: UInt64):
 
 
 def _noop_op_handler(event: Event):
+    pass
+
+
+def _noop_shard_msg_handler(msg: CrossShardMsg):
     pass
 
 
@@ -191,6 +197,11 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
     var _pools_freed: Bool
     var _record_dispatched_events: Bool
     var _dispatched_events: List[Event]
+    var _shard_id: Int
+    var _ring_dir: Optional[Pointer[ShardRingDirectory, MutUntrackedOrigin]]
+    var _inbox: List[CrossShardMsg]
+    var _has_msg_handler: Bool
+    var _msg_handler: MsgHandler
 
     def __init__(
         out self,
@@ -218,6 +229,11 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
         self._pools_freed = False
         self._record_dispatched_events = False
         self._dispatched_events = List[Event]()
+        self._shard_id = 0
+        self._ring_dir = None
+        self._inbox = List[CrossShardMsg](capacity=16)
+        self._has_msg_handler = False
+        self._msg_handler = _noop_shard_msg_handler
 
     def __init__(
         out self: Shard[SimBackend],
@@ -253,6 +269,11 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
         self._pools_freed = False
         self._record_dispatched_events = False
         self._dispatched_events = List[Event]()
+        self._shard_id = 0
+        self._ring_dir = None
+        self._inbox = List[CrossShardMsg](capacity=16)
+        self._has_msg_handler = False
+        self._msg_handler = _noop_shard_msg_handler
 
     # --- Lease & RecvChunk ownership ---
 
@@ -493,6 +514,80 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
         """Request cancellation of an in-flight operation."""
         return self.backend.cancel(token)
 
+    # --- Cross-Shard MSG_RING Channel ---
+
+    def ring_fd(self) -> Int32:
+        return self.backend.ring_fd()
+
+    def shard_id(self) -> Int:
+        return self._shard_id
+
+    def set_shard_id(mut self, shard_id: Int):
+        self._shard_id = shard_id
+
+    def set_ring_directory(
+        mut self, dir_ptr: Pointer[ShardRingDirectory, ImmAnyOrigin]
+    ):
+        """Attach the read-only `ShardRingDirectory` published at startup barrier."""
+        self._ring_dir = (
+            dir_ptr.unsafe_mut_cast[True]()
+            .unsafe_origin_cast[MutUntrackedOrigin]()
+        )
+
+    def set_msg_handler(mut self, handler: MsgHandler):
+        """Register the shard's cross-shard inbox handler."""
+        self._has_msg_handler = True
+        self._msg_handler = handler
+
+    def clear_msg_handler(mut self):
+        self._has_msg_handler = False
+        self._msg_handler = _noop_shard_msg_handler
+
+    def inbox_count(self) -> Int:
+        return len(self._inbox)
+
+    def drain_inbox(mut self) -> List[CrossShardMsg]:
+        var out = self._inbox^
+        self._inbox = List[CrossShardMsg](capacity=16)
+        return out^
+
+    def send_msg_fd(
+        mut self,
+        target_ring_fd: Int32,
+        payload_len: UInt32,
+        tag: UInt32,
+        gen_or_src_shard: Optional[UInt32] = None,
+        task_id: UInt64 = 0,
+    ) raises -> OpToken:
+        if self.shutting_down:
+            raise Error("Shard is shutting down: send_msg rejected")
+        var src = (
+            gen_or_src_shard.unsafe_value()
+            if gen_or_src_shard
+            else UInt32(self._shard_id)
+        )
+        var tok = self.backend.send_msg(target_ring_fd, payload_len, src, tag)
+        if task_id != 0:
+            self.register_op_task(tok, task_id)
+        return tok
+
+    def send_msg(
+        mut self,
+        target_shard_id: Int,
+        payload_len: UInt32,
+        tag: UInt32,
+        gen_or_src_shard: Optional[UInt32] = None,
+        task_id: UInt64 = 0,
+    ) raises -> OpToken:
+        if not self._ring_dir:
+            raise Error("Shard.send_msg: ring directory not attached")
+        var target_fd = self._ring_dir.unsafe_value()[].ring_fd(
+            target_shard_id
+        )
+        return self.send_msg_fd(
+            target_fd, payload_len, tag, gen_or_src_shard, task_id
+        )
+
     # --- Timers ---
 
     def after(
@@ -580,6 +675,12 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
     def _dispatch_event(mut self, event: Event):
         if self._record_dispatched_events:
             self._dispatched_events.append(event.copy())
+        if TokenCodec.decode_kind(event.token.raw) == TokenCodec.MSG:
+            var msg = CrossShardMsg.from_event(event)
+            self._inbox.append(msg)
+            if self._has_msg_handler:
+                self._msg_handler(msg)
+            return
         var i = 0
         while i < len(self._op_regs):
             if self._op_regs[i].token == event.token:
@@ -768,6 +869,7 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
             self._event_head = 0
             self._op_regs.clear()
             self._timer_wake_tasks.clear()
+            self._inbox.clear()
             self.backend.free_pools()
             self._pools_freed = True
 

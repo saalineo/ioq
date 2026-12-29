@@ -1,6 +1,7 @@
 from std.memory import OpaquePointer, Pointer
 from src.ioq.errors import IoqError
 from src.ioq.lease_pool import LeasePool
+from src.ioq.msg_ring import CrossShardMsg, MsgHandler
 from src.ioq.op_table import F_BUFFER, F_MORE, OpTable
 from src.ioq.recv_pool import RecvBufState, RecvRingTracker
 from src.ioq.token import TokenCodec
@@ -35,12 +36,14 @@ from src.sys.liburing import (
     shim_msg_nosignal,
     shim_prep_cancel64,
     shim_prep_cancel_all,
-    shim_prep_close,
+        shim_prep_close,
+    shim_prep_msg_ring,
     shim_prep_multishot_accept,
     shim_prep_recv_multishot,
     shim_prep_send,
     shim_register_buf_ring,
     shim_register_iowq_max_workers,
+    shim_ring_fd,
     shim_sock_nonblock_cloexec,
     shim_submit_and_wait_timeout,
     shim_unregister_buf_ring,
@@ -308,6 +311,10 @@ struct ProvidedBufRing(Movable):
         Self._free_allocs(self._br, self._slab)
 
 
+def _noop_uring_msg_handler(msg: CrossShardMsg):
+    pass
+
+
 struct UringBackend(Backend, Movable):
     """Real Linux `io_uring` backend using `c/ioq_uring_shim.c` + `liburing-ffi`.
 
@@ -336,6 +343,8 @@ struct UringBackend(Backend, Movable):
     var _total_file_ops: Int
     var _in_flight_file_ops: Int
     var _iowq_fallback_ops: Int
+    var _has_msg_handler: Bool
+    var _msg_handler: MsgHandler
 
     def __init__(
         out self,
@@ -392,6 +401,8 @@ struct UringBackend(Backend, Movable):
         self._total_file_ops = 0
         self._in_flight_file_ops = 0
         self._iowq_fallback_ops = 0
+        self._has_msg_handler = False
+        self._msg_handler = _noop_uring_msg_handler
 
         var iovecs = self._leases.build_iovecs()
         var reg_rc = uring_register_buffers(
@@ -480,6 +491,23 @@ struct UringBackend(Backend, Movable):
 
     def ring_initialized(self) -> Bool:
         return self._initialized
+
+    def ring_fd(self) -> Int32:
+        """Return the underlying io_uring file descriptor, or `-1` if uninitialized."""
+        if not self._initialized or not self._ring:
+            return -1
+        return shim_ring_fd(
+            self._ring.unsafe_value().unsafe_origin_cast[MutAnyOrigin]()
+        )
+
+    def set_msg_handler(mut self, handler: MsgHandler):
+        """Register a direct cross-shard `MSG` handler invoked during `wait()`/`poll()`."""
+        self._has_msg_handler = True
+        self._msg_handler = handler
+
+    def clear_msg_handler(mut self):
+        self._has_msg_handler = False
+        self._msg_handler = _noop_uring_msg_handler
 
     def is_shutting_down(self) -> Bool:
         return self._shutting_down
@@ -826,6 +854,29 @@ struct UringBackend(Backend, Movable):
         self._in_flight_file_ops += 1
         return tok
 
+    def send_msg(
+        mut self,
+        target_ring_fd: Int32,
+        payload_len: UInt32,
+        gen_or_src_shard: UInt32,
+        tag: UInt32,
+    ) raises -> OpToken:
+        """Submit `IORING_OP_MSG_RING` to `target_ring_fd` with packed `MSG` user_data."""
+        if self._shutting_down:
+            raise Error("UringBackend is shutting down: send_msg rejected")
+        if target_ring_fd < 0:
+            raise Error("UringBackend.send_msg: invalid target_ring_fd")
+        if not self._ops.has_capacity():
+            raise Error("UringBackend OpTable capacity exhausted")
+        var sqe = self.get_sqe_or_submit()
+        var tok = self._ops.allocate(OpKind.MSG_RING)
+        var msg_ud = TokenCodec.encode(TokenCodec.MSG, gen_or_src_shard, tag)
+        shim_prep_msg_ring(
+            sqe, target_ring_fd, payload_len, msg_ud, UInt32(0)
+        )
+        uring_sqe_set_data64(sqe, tok.raw)
+        return tok
+
     def write(
         mut self,
         fd: Int32,
@@ -920,7 +971,20 @@ struct UringBackend(Backend, Movable):
         res: Int32,
         flags: UInt32,
     ) -> Optional[Event]:
-        """Translate a raw CQE into an `Event`, updating `OpTable` and `RecvRingTracker`."""
+        """Translate a raw CQE into an `Event`, updating `OpTable` and `RecvRingTracker`.
+
+        Cross-shard `TokenCodec.MSG` CQEs bypass `OpTable` entirely.
+        """
+        if TokenCodec.decode_kind(ud) == TokenCodec.MSG:
+            return Event(
+                token=OpToken(ud),
+                res=res,
+                flags=flags,
+                buf_id=None,
+                final=True,
+                err=Int32(0),
+                op_kind=OpKind.MSG_RING,
+            )
         var err = res if res < 0 else Int32(0)
         var cqe_flags = flags & ~F_MORE if res == _ERRNO_ENOBUFS else flags
         var ev_opt = ops.on_completion(
@@ -957,6 +1021,13 @@ struct UringBackend(Backend, Movable):
                 )
                 if ev_opt:
                     var ev = ev_opt.take()
+                    if ev.op_kind == OpKind.MSG_RING:
+                        if self._has_msg_handler:
+                            self._msg_handler(CrossShardMsg.from_event(ev))
+                        else:
+                            events.append(ev^)
+                        delivered += 1
+                        continue
                     if ev.op_kind == OpKind.ACCEPT and ev.res >= 0:
                         self.track_fd(ev.res)
                     elif (

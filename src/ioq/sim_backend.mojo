@@ -1098,6 +1098,20 @@ struct SimBackend(Backend, Movable):
             )
             return False
 
+        if TokenCodec.decode_kind(cqe.user_data) == TokenCodec.MSG:
+            events.append(
+                Event(
+                    token=OpToken(cqe.user_data),
+                    res=cqe.res,
+                    flags=cqe.flags,
+                    buf_id=None,
+                    final=True,
+                    err=cqe.err,
+                    op_kind=OpKind.MSG_RING,
+                )
+            )
+            return True
+
         if cqe.is_recv_data:
             if not self._is_op_live(cqe.user_data):
                 _ = self._ops.on_completion(
@@ -1135,6 +1149,20 @@ struct SimBackend(Backend, Movable):
                 events.append(ev^)
                 return True
             return False
+
+        if TokenCodec.decode_kind(cqe.user_data) == TokenCodec.MSG:
+            events.append(
+                Event(
+                    token=OpToken(cqe.user_data),
+                    res=cqe.res,
+                    flags=cqe.flags,
+                    buf_id=None,
+                    final=True,
+                    err=cqe.err,
+                    op_kind=OpKind.MSG_RING,
+                )
+            )
+            return True
 
         var ev_opt = self._ops.on_completion(
             cqe.user_data, Int(cqe.res), Int(cqe.err), cqe.flags
@@ -1239,6 +1267,58 @@ struct SimBackend(Backend, Movable):
         self._staged_cqes.clear()
         self._cq_heap.clear()
         self._pools_freed = True
+
+    def ring_fd(self) -> Int32:
+        return Int32(0)
+
+    def send_msg(
+        mut self,
+        target_ring_fd: Int32,
+        payload_len: UInt32,
+        gen_or_src_shard: UInt32,
+        tag: UInt32,
+    ) raises -> OpToken:
+        if self._shutting_down:
+            raise Error("SimBackend is shutting down: send_msg rejected")
+        if target_ring_fd < 0:
+            raise Error("SimBackend.send_msg: invalid target_ring_fd")
+        if not self._ops.has_capacity():
+            raise Error("SimBackend OpTable capacity exhausted")
+        var tok = self._ops.allocate(OpKind.MSG_RING)
+        self._stage_cqe(
+            self._clock + UInt64(1),
+            tok.raw,
+            Int32(0),
+            Int32(0),
+            UInt32(0),
+            False,
+            False,
+            OpKind.MSG_RING,
+            Int32(0),
+        )
+        self._unsubmitted_ops += 1
+        return tok
+
+    def inject_msg(
+        mut self,
+        payload_len: UInt32,
+        gen_or_src_shard: UInt32,
+        tag: UInt32,
+        delay_ns: UInt64 = 1,
+    ):
+        """Stage an incoming `TokenCodec.MSG` CQE on this simulated ring."""
+        var ud = TokenCodec.encode(TokenCodec.MSG, gen_or_src_shard, tag)
+        self._stage_cqe(
+            self._clock + delay_ns,
+            ud,
+            Int32(payload_len),
+            Int32(0),
+            UInt32(0),
+            False,
+            False,
+            OpKind.MSG_RING,
+            Int32(0),
+        )
 
     def wait(
         mut self,

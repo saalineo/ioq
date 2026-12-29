@@ -519,6 +519,10 @@ def ring_init(
     )
 
 
+def shim_ring_fd(ring: OpaquePointer[MutAnyOrigin]) -> Int32:
+    return external_call["ioq_ring_fd", c_int](ring)
+
+
 # --- liburing-ffi FFI bindings (taking opaque ring pointer) ---
 
 
@@ -827,6 +831,18 @@ def shim_prep_close(
     fd: Int32,
 ):
     external_call["ioq_prep_close", NoneType](sqe, c_int(fd))
+
+
+def shim_prep_msg_ring(
+    sqe: Pointer[IoUringSqe, MutAnyOrigin],
+    target_ring_fd: Int32,
+    length: UInt32,
+    data: UInt64,
+    flags: UInt32 = 0,
+):
+    external_call["ioq_prep_msg_ring", NoneType](
+        sqe, c_int(target_ring_fd), c_uint(length), data, c_uint(flags)
+    )
 
 
 def shim_monotonic_ns() -> UInt64:

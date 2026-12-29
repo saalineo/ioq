@@ -90,6 +90,7 @@ int ioq_shim_version(void);
 void *ioq_ring_alloc(void);
 void ioq_ring_free(void *ring);
 int ioq_ring_init(void *ring, unsigned entries, unsigned flags, unsigned cq_entries);
+int ioq_ring_fd(const void *ring);
 
 /* C ABI layout introspection for startup verification in Mojo */
 int ioq_layout_check(struct ioq_layout_info *out);
@@ -130,6 +131,13 @@ void ioq_prep_send(void *sqe, int sockfd, const void *buf, size_t len, int flags
 void ioq_prep_cancel64(void *sqe, uint64_t user_data, int flags);
 void ioq_prep_cancel_all(void *sqe);
 void ioq_prep_close(void *sqe, int fd);
+void ioq_prep_msg_ring(
+    void *sqe,
+    int target_ring_fd,
+    unsigned int len,
+    uint64_t data,
+    unsigned int flags
+);
 
 /* wait, overflow, and monotonic clock helpers */
 uint64_t ioq_monotonic_ns(void);
@@ -179,6 +187,11 @@ int ioq_thread_is_pinned_to(int core_id);
 int ioq_thread_spawn(void *(*fn)(void *), void *arg, uint64_t *out_tid);
 uint64_t ioq_thread_spawn_pinned(void *(*fn)(void *), void *arg, int core_id);
 int ioq_thread_join(uint64_t tid, void **out_ret);
+
+/* Startup barrier helpers */
+void *ioq_barrier_alloc(unsigned int count);
+void ioq_barrier_free(void *barrier);
+int ioq_barrier_wait(void *barrier);
 
 #ifdef __cplusplus
 }

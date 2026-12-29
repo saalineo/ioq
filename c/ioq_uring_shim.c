@@ -77,6 +77,13 @@ int ioq_ring_init(void *ring, unsigned entries, unsigned flags, unsigned cq_entr
     return io_uring_queue_init_params(entries, (struct io_uring *)ring, &params);
 }
 
+int ioq_ring_fd(const void *ring) {
+    if (!ring) {
+        return -1;
+    }
+    return ((const struct io_uring *)ring)->ring_fd;
+}
+
 int ioq_layout_check(struct ioq_layout_info *out) {
     if (!out) {
         return -1;
@@ -269,6 +276,22 @@ void ioq_prep_cancel_all(void *sqe) {
 
 void ioq_prep_close(void *sqe, int fd) {
     io_uring_prep_close((struct io_uring_sqe *)sqe, fd);
+}
+
+void ioq_prep_msg_ring(
+    void *sqe,
+    int target_ring_fd,
+    unsigned int len,
+    uint64_t data,
+    unsigned int flags
+) {
+    io_uring_prep_msg_ring(
+        (struct io_uring_sqe *)sqe,
+        target_ring_fd,
+        len,
+        data,
+        flags
+    );
 }
 
 uint64_t ioq_monotonic_ns(void) {
@@ -696,4 +719,43 @@ int ioq_thread_join(uint64_t tid, void **out_ret) {
     }
     int rc = pthread_join((pthread_t)tid, out_ret);
     return rc == 0 ? 0 : -rc;
+}
+
+void *ioq_barrier_alloc(unsigned int count) {
+    if (count == 0) {
+        return NULL;
+    }
+    pthread_barrier_t *b = (pthread_barrier_t *)malloc(sizeof(pthread_barrier_t));
+    if (!b) {
+        return NULL;
+    }
+    int rc = pthread_barrier_init(b, NULL, count);
+    if (rc != 0) {
+        free(b);
+        return NULL;
+    }
+    return b;
+}
+
+void ioq_barrier_free(void *barrier) {
+    if (!barrier) {
+        return;
+    }
+    pthread_barrier_t *b = (pthread_barrier_t *)barrier;
+    pthread_barrier_destroy(b);
+    free(b);
+}
+
+int ioq_barrier_wait(void *barrier) {
+    if (!barrier) {
+        return -EINVAL;
+    }
+    int rc = pthread_barrier_wait((pthread_barrier_t *)barrier);
+    if (rc == PTHREAD_BARRIER_SERIAL_THREAD) {
+        return 1;
+    }
+    if (rc == 0) {
+        return 0;
+    }
+    return -rc;
 }
