@@ -22,17 +22,27 @@ from src.ioq.types import (
     SyncMode,
 )
 from src.sys.kqueue import (
+    IOQ_KQ_FILE_READ,
+    IOQ_KQ_FILE_SYNC,
+    IOQ_KQ_FILE_WRITE,
     IOQ_KQ_FILTER_READ,
     IOQ_KQ_FILTER_USER,
     IOQ_KQ_FILTER_WRITE,
     IOQ_KQ_FLAG_EOF,
     IOQ_KQ_FLAG_ERROR,
     KqEvent,
+    KqFileCqe,
     shim_fd_set_nonblock,
     shim_kq_accept,
     shim_kq_close,
     shim_kq_create,
     shim_kq_delete_filter,
+    shim_kq_file_pool_cancel_all_and_drain,
+    shim_kq_file_pool_cancel_queued,
+    shim_kq_file_pool_create,
+    shim_kq_file_pool_destroy,
+    shim_kq_file_pool_drain_cqes,
+    shim_kq_file_pool_submit,
     shim_kq_fsync,
     shim_kq_pread,
     shim_kq_pwrite,
@@ -112,6 +122,8 @@ struct KqueueBackend(Backend, Movable):
     var _pending: List[KqPendingOp]
     var _local_completions: List[Event]
     var _kq_scratch: List[KqEvent]
+    var _file_cqe_scratch: List[KqFileCqe]
+    var _file_pool: Optional[OpaquePointer[MutUntrackedOrigin]]
     var _tracked_fds: List[Int32]
     var _shutting_down: Bool
     var _pools_freed: Bool
@@ -124,6 +136,7 @@ struct KqueueBackend(Backend, Movable):
         lease_size: Int = 4096,
         num_recv_chunks: Int = 256,
         recv_chunk_size: Int = 4096,
+        file_threads: Int = 4,
     ) raises:
         if op_capacity <= 0 or num_leases <= 0 or num_recv_chunks <= 0:
             raise Error("KqueueBackend capacities must be positive")
@@ -144,6 +157,12 @@ struct KqueueBackend(Backend, Movable):
                 "ioq_kq_register_user_wakeup failed with errno "
                 + String(wake_rc)
             )
+        var fpool = shim_kq_file_pool_create(
+            kq, Self.WAKE_IDENT, Int32(file_threads), Int32(op_capacity)
+        )
+        if not fpool:
+            _ = shim_kq_close(kq)
+            raise Error("ioq_kq_file_pool_create failed")
 
         self._kq = kq
         self._ops = OpTable(op_capacity)
@@ -163,6 +182,10 @@ struct KqueueBackend(Backend, Movable):
         self._kq_scratch = List[KqEvent](capacity=64)
         for _ in range(64):
             self._kq_scratch.append(KqEvent())
+        self._file_cqe_scratch = List[KqFileCqe](capacity=64)
+        for _ in range(64):
+            self._file_cqe_scratch.append(KqFileCqe())
+        self._file_pool = fpool
         self._tracked_fds = List[Int32]()
         self._shutting_down = False
         self._pools_freed = False
@@ -177,6 +200,13 @@ struct KqueueBackend(Backend, Movable):
             self._teardown()
 
     def _teardown(mut self):
+        if self._file_pool:
+            _ = shim_kq_file_pool_cancel_all_and_drain(
+                self._file_pool.unsafe_value().unsafe_origin_cast[MutAnyOrigin](),
+                UInt64(1_000_000_000),
+            )
+            shim_kq_file_pool_destroy(self._file_pool.unsafe_value())
+            self._file_pool = None
         if self._kq >= 0:
             _ = shim_kq_close(self._kq)
             self._kq = -1
@@ -446,19 +476,35 @@ struct KqueueBackend(Backend, Movable):
 
         var l_idx = Int(lease.index)
         var tok = self._ops.allocate(OpKind.READ, lease^)
+        var idx = Int(TokenCodec.decode_index(tok.raw))
+        self._pending[idx] = KqPendingOp(
+            fd=fd,
+            op_kind=OpKind.READ,
+            filter=0,
+            armed=False,
+            length=length,
+            sent_or_done=0,
+            buf_offset=buf_offset,
+            file_offset=offset,
+            is_chunk_send=False,
+            chunk_id=0,
+        )
         var buf_ptr = self._leases._storage.unsafe_ptr().unsafe_offset(
             l_idx * self._leases.lease_size() + Int(buf_offset)
         )
-        var n = shim_kq_pread(
+        var rc = shim_kq_file_pool_submit(
+            self._file_pool.unsafe_value().unsafe_origin_cast[MutAnyOrigin](),
+            tok.raw,
+            IOQ_KQ_FILE_READ,
             fd,
             OpaquePointer[MutAnyOrigin](unsafe_from_address=Int(buf_ptr)),
             Int(length),
             offset,
+            False,
         )
-        if n >= 0:
-            self._complete_slot(tok, n, OK, True)
-        else:
-            self._complete_slot(tok, n, normalize_errno(Int32(-n)), True)
+        if rc < 0:
+            self._pending[idx].clear()
+            self._complete_slot(tok, Int(rc), normalize_errno(-rc), True)
         return tok
 
     def write(
@@ -492,19 +538,35 @@ struct KqueueBackend(Backend, Movable):
 
         var l_idx = Int(lease.index)
         var tok = self._ops.allocate(OpKind.WRITE, lease^)
+        var idx = Int(TokenCodec.decode_index(tok.raw))
+        self._pending[idx] = KqPendingOp(
+            fd=fd,
+            op_kind=OpKind.WRITE,
+            filter=0,
+            armed=False,
+            length=length,
+            sent_or_done=0,
+            buf_offset=buf_offset,
+            file_offset=offset,
+            is_chunk_send=False,
+            chunk_id=0,
+        )
         var buf_ptr = self._leases._storage.unsafe_ptr().unsafe_offset(
             l_idx * self._leases.lease_size() + Int(buf_offset)
         )
-        var n = shim_kq_pwrite(
+        var rc = shim_kq_file_pool_submit(
+            self._file_pool.unsafe_value().unsafe_origin_cast[MutAnyOrigin](),
+            tok.raw,
+            IOQ_KQ_FILE_WRITE,
             fd,
-            OpaquePointer[ImmAnyOrigin](unsafe_from_address=Int(buf_ptr)),
+            OpaquePointer[MutAnyOrigin](unsafe_from_address=Int(buf_ptr)),
             Int(length),
             offset,
+            False,
         )
-        if n >= 0:
-            self._complete_slot(tok, n, OK, True)
-        else:
-            self._complete_slot(tok, n, normalize_errno(Int32(-n)), True)
+        if rc < 0:
+            self._pending[idx].clear()
+            self._complete_slot(tok, Int(rc), normalize_errno(-rc), True)
         return tok
 
     def sync(
@@ -517,21 +579,56 @@ struct KqueueBackend(Backend, Movable):
         if not self._ops.has_capacity():
             raise Error("KqueueBackend OpTable capacity exhausted")
         var tok = self._ops.allocate(OpKind.SYNC)
-        var rc = shim_kq_fsync(fd, mode == SyncMode.DATA_ONLY)
-        if rc == 0:
-            self._complete_slot(tok, 0, OK, True)
-        else:
+        var idx = Int(TokenCodec.decode_index(tok.raw))
+        self._pending[idx] = KqPendingOp(
+            fd=fd,
+            op_kind=OpKind.SYNC,
+            filter=0,
+            armed=False,
+            length=0,
+            sent_or_done=0,
+            buf_offset=0,
+            file_offset=0,
+            is_chunk_send=False,
+            chunk_id=0,
+        )
+        var rc = shim_kq_file_pool_submit(
+            self._file_pool.unsafe_value().unsafe_origin_cast[MutAnyOrigin](),
+            tok.raw,
+            IOQ_KQ_FILE_SYNC,
+            fd,
+            None,
+            0,
+            UInt64(0),
+            mode == SyncMode.DATA_ONLY,
+        )
+        if rc < 0:
+            self._pending[idx].clear()
             self._complete_slot(tok, Int(rc), normalize_errno(-rc), True)
         return tok
 
     def cancel(mut self, token: OpToken) raises -> Bool:
-        """Transition `InFlight -> Cancelling`, disarm `kevent` filter, and
-        push a synthetic `CANCELLED` `final=True` completion, triggering `EVFILT_USER`.
+        """Transition `InFlight -> Cancelling`, disarm `kevent` filter or
+        cancel queued file-pool job, and trigger `EVFILT_USER`.
         """
         if not self._ops.request_cancel(token):
             return False
         var idx = Int(TokenCodec.decode_index(token.raw))
         if idx >= 0 and idx < len(self._pending):
+            var kind = self._pending[idx].op_kind
+            if (
+                kind == OpKind.READ
+                or kind == OpKind.WRITE
+                or kind == OpKind.SYNC
+            ):
+                if self._file_pool:
+                    _ = shim_kq_file_pool_cancel_queued(
+                        self._file_pool.unsafe_value().unsafe_origin_cast[
+                            MutAnyOrigin
+                        ](),
+                        token.raw,
+                    )
+                return True
             if self._pending[idx].armed:
                 _ = shim_kq_delete_filter(
                     self._kq, self._pending[idx].fd, self._pending[idx].filter
@@ -726,6 +823,34 @@ struct KqueueBackend(Backend, Movable):
                     if ev_opt:
                         events.append(ev_opt.take())
 
+    def _drain_file_pool_cqes(
+        mut self, mut events: List[Event], max_events: Int
+    ) -> Int:
+        if not self._file_pool or max_events <= 0:
+            return 0
+        var cap = min(max_events, len(self._file_cqe_scratch))
+        var n = shim_kq_file_pool_drain_cqes(
+            self._file_pool.unsafe_value().unsafe_origin_cast[MutAnyOrigin](),
+            self._file_cqe_scratch.unsafe_ptr().unsafe_origin_cast[
+                MutAnyOrigin
+            ](),
+            Int32(cap),
+        )
+        var emitted = 0
+        for i in range(Int(n)):
+            var cqe = self._file_cqe_scratch[i].copy()
+            var idx = Int(TokenCodec.decode_index(cqe.token))
+            if idx >= 0 and idx < len(self._pending):
+                self._pending[idx].clear()
+            var norm_err = Int(normalize_errno(cqe.err).code) if cqe.err != 0 else 0
+            var ev_opt = self._ops.on_completion(
+                cqe.token, Int(cqe.res), norm_err, UInt32(0)
+            )
+            if ev_opt:
+                events.append(ev_opt.take())
+                emitted += 1
+        return emitted
+
     def poll(mut self, mut events: List[Event], max_events: Int) raises -> Int:
         return self.wait(events, UInt64(0), max_events)
 
@@ -757,6 +882,10 @@ struct KqueueBackend(Backend, Movable):
             if emitted >= max_events:
                 return emitted
 
+        emitted += self._drain_file_pool_cqes(events, max_events - emitted)
+        if emitted >= max_events:
+            return emitted
+
         var eff_timeout = UInt64(0) if emitted > 0 else timeout_ns
         var kq_max = min(max_events - emitted, len(self._kq_scratch))
         var n = shim_kq_wait(
@@ -772,7 +901,9 @@ struct KqueueBackend(Backend, Movable):
         for i in range(Int(n)):
             var kev = self._kq_scratch[i].copy()
             self._handle_kq_event(kev, events, before + max_events - emitted)
-        return len(events) - before + emitted
+        emitted += len(events) - before
+        emitted += self._drain_file_pool_cqes(events, max_events - emitted)
+        return emitted
 
     def now_ns(self) -> UInt64:
         return shim_monotonic_ns()
@@ -807,9 +938,21 @@ struct KqueueBackend(Backend, Movable):
         self._shutting_down = True
 
     def try_cancel_all(mut self) -> Bool:
+        if self._file_pool:
+            _ = shim_kq_file_pool_cancel_all_and_drain(
+                self._file_pool.unsafe_value().unsafe_origin_cast[MutAnyOrigin](),
+                UInt64(0),
+            )
         for i in range(len(self._pending)):
             var slot = self._ops.slot(i)
             if slot.state == OpState.InFlight:
+                var kind = self._pending[i].op_kind
+                if (
+                    kind == OpKind.READ
+                    or kind == OpKind.WRITE
+                    or kind == OpKind.SYNC
+                ):
+                    continue
                 var tok = OpToken(
                     TokenCodec.encode(
                         TokenCodec.OP, slot.generation, UInt32(i)

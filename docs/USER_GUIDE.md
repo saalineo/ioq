@@ -55,7 +55,7 @@ pixi run bash scripts/build_mojo.sh path/to/your_app.mojo build/your_app
 
 ## 4. Writing a Single-Shard Event Loop (`Shard[B]`)
 
-`Shard[B]` is parameterized over `B: Backend & Movable & Deinitable` (`SimBackend` by default, or `UringBackend` for Linux `io_uring`).
+`Shard[B]` is parameterized over `B: Backend & Movable & Deinitable` (`SimBackend` by default, `UringBackend` for Linux `io_uring`, or `KqueueBackend` for macOS/BSD `kqueue`).
 
 ### Minimal `SimBackend` Shard
 ```mojo

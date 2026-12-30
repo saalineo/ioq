@@ -1,4 +1,4 @@
-from std.memory import OpaquePointer
+from std.memory import OpaquePointer, Pointer
 from std.testing import assert_equal, assert_false, assert_true
 from src.ioq import (
     CANCELLED,
@@ -8,16 +8,27 @@ from src.ioq import (
     TcpListener,
 )
 from src.sys import (
+    IOQ_KQ_FILE_READ,
+    IOQ_KQ_FILE_SYNC,
+    IOQ_KQ_FILE_WRITE,
+    KqFileCqe,
     shim_fd_set_nonblock,
+    shim_kq_file_pool_cancel_all_and_drain,
+    shim_kq_file_pool_cancel_queued,
+    shim_kq_file_pool_create,
+    shim_kq_file_pool_destroy,
+    shim_kq_file_pool_drain_cqes,
+    shim_kq_file_pool_submit,
+    shim_kq_fsync,
     shim_kq_is_supported,
     shim_kq_pread,
     shim_kq_pwrite,
-    shim_kq_fsync,
     shim_kq_trigger_user_wakeup,
 )
 from src.sys.liburing import (
     shim_close_fd,
     shim_open_rw_create_trunc,
+    shim_sleep_ms,
     shim_tcp_connect,
     shim_unlink_path,
 )
@@ -113,6 +124,109 @@ def test_kqueue_backend_and_cancel() raises:
     print("[PASS] KqueueBackend EVFILT_USER, accept, cancel, and 5-step shutdown")
 
 
+def test_bounded_file_thread_pool() raises:
+    var path = "/tmp/ioq_kq_file_pool_test.bin"
+    _ = shim_unlink_path(path)
+    var fd = shim_open_rw_create_trunc(path)
+    assert_true(fd >= 0)
+
+    # Create a 2-thread bounded pool (kq_fd=-1 skips EVFILT_USER on Linux)
+    var pool_opt = shim_kq_file_pool_create(Int32(-1), UInt64(0), Int32(2), Int32(16))
+    assert_true(Bool(pool_opt))
+    var pool = pool_opt.unsafe_value().unsafe_origin_cast[MutAnyOrigin]()
+
+    var msg = String("bounded-pool-payload")
+    var msg_bytes = msg.as_bytes()
+    var msg_len = len(msg_bytes)
+
+    # 1. Submit async WRITE -> drain CQE
+    assert_equal(
+        shim_kq_file_pool_submit(
+            pool,
+            UInt64(101),
+            IOQ_KQ_FILE_WRITE,
+            fd,
+            OpaquePointer[MutAnyOrigin](
+                unsafe_from_address=Int(msg_bytes.unsafe_ptr())
+            ),
+            msg_len,
+            UInt64(0),
+            False,
+        ),
+        Int32(0),
+    )
+    var cqes = List[KqFileCqe](capacity=8)
+    for _ in range(8):
+        cqes.append(KqFileCqe())
+    var got = Int32(0)
+    for _ in range(100):
+        got = shim_kq_file_pool_drain_cqes(
+            pool,
+            cqes.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+            Int32(8),
+        )
+        if got > 0:
+            break
+        shim_sleep_ms(2)
+    assert_equal(got, Int32(1))
+    assert_equal(cqes[0].token, UInt64(101))
+    assert_equal(cqes[0].res, Int64(msg_len))
+    assert_equal(cqes[0].err, Int32(0))
+
+    # 2. Submit SYNC + READ -> drain CQEs
+    assert_equal(
+        shim_kq_file_pool_submit(
+            pool,
+            UInt64(102),
+            IOQ_KQ_FILE_SYNC,
+            fd,
+            None,
+            0,
+            UInt64(0),
+            False,
+        ),
+        Int32(0),
+    )
+    var rbuf = List[UInt8](length=msg_len, fill=0)
+    assert_equal(
+        shim_kq_file_pool_submit(
+            pool,
+            UInt64(103),
+            IOQ_KQ_FILE_READ,
+            fd,
+            OpaquePointer[MutAnyOrigin](unsafe_from_address=Int(rbuf.unsafe_ptr())),
+            msg_len,
+            UInt64(0),
+            False,
+        ),
+        Int32(0),
+    )
+
+    var total_got = 0
+    for _ in range(100):
+        var n = Int(
+            shim_kq_file_pool_drain_cqes(
+                pool,
+                cqes.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+                Int32(8),
+            )
+        )
+        total_got += n
+        if total_got >= 2:
+            break
+        shim_sleep_ms(2)
+    assert_equal(total_got, 2)
+    for i in range(msg_len):
+        assert_equal(rbuf[i], msg_bytes[i])
+
+    assert_true(shim_kq_file_pool_cancel_all_and_drain(pool, UInt64(500_000_000)))
+    shim_kq_file_pool_destroy(pool_opt.unsafe_value())
+    _ = shim_close_fd(fd)
+    _ = shim_unlink_path(path)
+    print("[PASS] bounded file thread pool write/sync/read + drain")
+
+
 def main() raises:
     test_kqueue_posix_helpers()
+    test_bounded_file_thread_pool()
     test_kqueue_backend_and_cancel()

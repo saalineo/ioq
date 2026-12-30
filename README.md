@@ -92,6 +92,10 @@ Each `Shard.tick()` runs four steps:
 - **Cross-Shard `IORING_OP_MSG_RING` Channel (`src/ioq/msg_ring.mojo`):** `ShardRingDirectory` (published before and frozen at `StartupBarrier`), `CrossShardMsg`, `MsgHandler`, and `Shard.send_msg()` / `Shard.send_msg_fd()`. `TokenCodec.MSG` CQEs bypass `OpTable`, waking `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN` shards directly without an `eventfd`.
 - **Multi-Shard Startup/Shutdown Coordinator (`src/ioq/coordinator.mojo`):** `MultiShardCoordinator` binds one `SO_REUSEPORT` + `SO_REUSEADDR` listener fd per shard (`bind_listeners`), coordinates startup via `StartupBarrier`, and broadcasts shutdown via an atomic flag + `IORING_OP_MSG_RING` wakeup (`SHUTDOWN_MSG_TAG`) so every shard runs its own independent 5-step drain and joins back to main.
 
+### macOS/BSD `kqueue` backend (`src/ioq/kqueue_backend.mojo`, `c/ioq_kqueue_shim.c`)
+
+`KqueueBackend` implements `Backend` on macOS/BSD using `kqueue`/`kevent` (`EVFILT_READ`, `EVFILT_WRITE`, `EVFILT_USER` wakeup) and a bounded `pthread` worker pool for `pread`/`pwrite`/`fsync`/`F_FULLFSYNC`, reusing the exact same `OpTable`, `LeasePool`, and `RecvRingTracker`. On Linux, `c/ioq_kqueue_shim.c` provides `-ENOSYS` stubs for `kqueue` while the bounded file pool compiles and runs portably.
+
 ### `io_uring` C shim and M0 layer (`c/`, `ioq/`, `src/sys/`)
 
 The `c/` directory contains `ioq_uring_shim.c` and `ioq_uring_shim.h`, which wrap `liburing-ffi` helpers (including inline `buf_ring` and multishot prep wrappers) and export struct layout checks (`ioq_layout_check`) for SQE/CQE/ring offsets. `ioq/` and `src/sys/liburing.mojo` hold the low-level Mojo FFI bindings and ring wrapper used by the M0 tests and benchmarks.
@@ -103,11 +107,13 @@ assets/
   logo.svg                    Project logo
 c/
   ioq_uring_shim.h/.c         liburing-ffi C shim and struct layout verification
+  ioq_kqueue_shim.h/.c        macOS/BSD kqueue, EVFILT_USER, and bounded file pool shim
 ioq/
   ring.mojo, uring_ffi.mojo   M0 io_uring ring wrapper and FFI bindings
 src/
   sys/
     liburing.mojo             liburing-ffi, socket, atomic, and MSG_RING bindings
+    kqueue.mojo               kqueue, EVFILT_USER, and bounded file pool bindings
     pthread.mojo              CPU affinity, pinned pthread spawn/join, StartupBarrier
   ioq/
     errors.mojo               Platform-neutral IoqError codes (Linux / Darwin errno mapping)
@@ -119,6 +125,7 @@ src/
     timer.mojo                TimerQueue min-heap and Shard.after() timer callbacks
     sim_backend.mojo          Deterministic SimBackend and SimRng
     uring_backend.mojo        Linux io_uring Backend and ProvidedBufRing
+    kqueue_backend.mojo       macOS/BSD kqueue readiness-to-completion Backend
     shard.mojo                Shard event loop, cross-shard inbox, and 5-step shutdown
     net.mojo                  TcpListener (incl. SO_REUSEPORT), TcpStream, StreamDispatcher
     echo.mojo                 Zero-copy chunk-send EchoServer
@@ -204,7 +211,8 @@ for f in \
   tests/test_uring_file_and_crash.mojo \
   tests/test_pthread_affinity.mojo \
   tests/test_msg_ring.mojo \
-  tests/test_coordinator.mojo; do
+  tests/test_coordinator.mojo \
+  tests/test_kqueue_backend.mojo; do
   name="$(basename "$f" .mojo)"
   pixi run bash scripts/build_mojo.sh "$f" "build/$name"
   "./build/$name"

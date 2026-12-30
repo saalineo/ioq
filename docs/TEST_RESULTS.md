@@ -25,6 +25,7 @@ Verified with `pixi run mojo -I . <file>` and `scripts/build_mojo.sh`:
 | `tests/test_pthread_affinity.mojo` | CPU count, `thread_spawn_pinned`, `thread_is_pinned_to`, `StartupBarrier` (`io_uring` subtest skips when `io_uring_setup` is restricted) | PASS |
 | `tests/test_uring_backend.mojo` | `ProvidedBufRing`, CQE decoding, `OpTable` error mapping (real-kernel ring init subtests skip when `io_uring_setup` is restricted) | PASS (non-kernel) |
 | `tests/test_crash_and_shutdown.py` | `SIGKILL` durability & short-deadline shutdown (`test_uring_file_and_crash.mojo`, skips when `io_uring_setup` is restricted) | SKIP (restricted env) |
+| `tests/test_kqueue_backend.mojo` | POSIX nonblock/pread/pwrite/fsync, bounded file thread pool write/sync/read + drain, `KqueueBackend` `Backend` conformance (3/3 checks; `kqueue` syscall skipped on Linux) | PASS |
 
 ## 2. Multi-Core Scaling Benchmark (Linux Real Kernel)
 

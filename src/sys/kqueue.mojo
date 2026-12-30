@@ -124,3 +124,91 @@ def shim_kq_fsync(fd: Int32, datasync: Bool = False) -> Int32:
     return external_call["ioq_kq_fsync", c_int](
         c_int(fd), c_int(1 if datasync else 0)
     )
+
+
+comptime IOQ_KQ_FILE_READ: Int32 = 1
+comptime IOQ_KQ_FILE_WRITE: Int32 = 2
+comptime IOQ_KQ_FILE_SYNC: Int32 = 3
+
+
+@fieldwise_init
+struct KqFileCqe(Copyable, Movable):
+    """Flat C-ABI `struct ioq_kq_file_cqe` returned by the bounded file pool."""
+
+    var token: UInt64
+    var res: Int64
+    var err: Int32
+    var _pad: Int32
+
+    def __init__(out self):
+        self.token = 0
+        self.res = 0
+        self.err = 0
+        self._pad = 0
+
+
+def shim_kq_file_pool_create(
+    kq_fd: Int32,
+    wake_ident: UInt64,
+    num_threads: Int32 = 4,
+    queue_cap: Int32 = 256,
+) -> Optional[OpaquePointer[MutUntrackedOrigin]]:
+    return external_call[
+        "ioq_kq_file_pool_create",
+        Optional[OpaquePointer[MutUntrackedOrigin]],
+    ](c_int(kq_fd), wake_ident, c_int(num_threads), c_int(queue_cap))
+
+
+def shim_kq_file_pool_destroy(pool: OpaquePointer[MutUntrackedOrigin]):
+    external_call["ioq_kq_file_pool_destroy", NoneType](pool)
+
+
+def shim_kq_file_pool_submit(
+    pool: OpaquePointer[MutAnyOrigin],
+    token: UInt64,
+    op_kind: Int32,
+    fd: Int32,
+    buf: Optional[OpaquePointer[MutAnyOrigin]],
+    length: Int,
+    offset: UInt64,
+    datasync: Bool = False,
+) -> Int32:
+    return external_call["ioq_kq_file_pool_submit", c_int](
+        pool,
+        token,
+        c_int(op_kind),
+        c_int(fd),
+        buf,
+        length,
+        offset,
+        c_int(1 if datasync else 0),
+    )
+
+
+def shim_kq_file_pool_drain_cqes(
+    pool: OpaquePointer[MutAnyOrigin],
+    out_cqes: Pointer[KqFileCqe, MutAnyOrigin],
+    max_cqes: Int32,
+) -> Int32:
+    return external_call["ioq_kq_file_pool_drain_cqes", c_int](
+        pool, out_cqes, c_int(max_cqes)
+    )
+
+
+def shim_kq_file_pool_cancel_queued(
+    pool: OpaquePointer[MutAnyOrigin],
+    token: UInt64,
+) -> Int32:
+    return external_call["ioq_kq_file_pool_cancel_queued", c_int](pool, token)
+
+
+def shim_kq_file_pool_cancel_all_and_drain(
+    pool: OpaquePointer[MutAnyOrigin],
+    timeout_ns: UInt64,
+) -> Bool:
+    return (
+        external_call["ioq_kq_file_pool_cancel_all_and_drain", c_int](
+            pool, timeout_ns
+        )
+        != 0
+    )

@@ -54,6 +54,43 @@ ssize_t ioq_kq_pread(int fd, void *buf, size_t len, uint64_t offset);
 ssize_t ioq_kq_pwrite(int fd, const void *buf, size_t len, uint64_t offset);
 int ioq_kq_fsync(int fd, int datasync);
 
+/* Bounded file I/O worker pool for pread/pwrite/fsync/F_FULLFSYNC */
+#define IOQ_KQ_FILE_READ  1
+#define IOQ_KQ_FILE_WRITE 2
+#define IOQ_KQ_FILE_SYNC  3
+
+struct ioq_kq_file_cqe {
+    uint64_t token;
+    int64_t res;
+    int32_t err;
+    int32_t _pad;
+};
+
+void *ioq_kq_file_pool_create(
+    int kq_fd,
+    uint64_t wake_ident,
+    int num_threads,
+    int queue_cap
+);
+void ioq_kq_file_pool_destroy(void *pool);
+int ioq_kq_file_pool_submit(
+    void *pool,
+    uint64_t token,
+    int op_kind,
+    int fd,
+    void *buf,
+    size_t length,
+    uint64_t offset,
+    int datasync
+);
+int ioq_kq_file_pool_drain_cqes(
+    void *pool,
+    struct ioq_kq_file_cqe *out_cqes,
+    int max_cqes
+);
+int ioq_kq_file_pool_cancel_queued(void *pool, uint64_t token);
+int ioq_kq_file_pool_cancel_all_and_drain(void *pool, uint64_t timeout_ns);
+
 #ifdef __cplusplus
 }
 #endif
