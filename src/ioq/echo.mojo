@@ -98,13 +98,17 @@ struct EchoServer(Movable):
         recv_chunk_size: Int = 4096,
         send_timeout_ns: UInt64 = 0,
         debug_checks: Bool = False,
+        existing_listener_fd: Int32 = -1,
+        existing_port: Int32 = 0,
     ) raises:
-        var bound_port: Int32 = 0
-        var lfd = shim_tcp_listen(ip, port, backlog, bound_port)
+        var bound_port: Int32 = existing_port
+        var lfd = existing_listener_fd
         if lfd < 0:
-            raise Error(
-                "EchoServer: ioq_tcp_listen failed with errno " + String(lfd)
-            )
+            lfd = shim_tcp_listen(ip, port, backlog, bound_port)
+            if lfd < 0:
+                raise Error(
+                    "EchoServer: ioq_tcp_listen failed with errno " + String(lfd)
+                )
 
         var backend: UringBackend
         try:
@@ -117,7 +121,8 @@ struct EchoServer(Movable):
                 recv_chunk_size=recv_chunk_size,
             )
         except err:
-            _ = shim_close_fd(lfd)
+            if existing_listener_fd < 0:
+                _ = shim_close_fd(lfd)
             raise err^
 
         backend.track_fd(lfd)

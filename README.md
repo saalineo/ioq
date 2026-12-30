@@ -78,6 +78,19 @@ Each `Shard.tick()` runs four steps:
 - `get_sqe_or_submit()` retries after `io_uring_submit_and_get_events` (or `io_uring_submit` when flushing) if the SQ is full. `accept()` submits multishot accept with `SOCK_NONBLOCK | SOCK_CLOEXEC`; `receive_stream()` submits multishot recv with `IOSQE_BUFFER_SELECT`; `send()` submits `IORING_OP_SEND` with `MSG_NOSIGNAL` (taking linear `Lease` ownership); `cancel()` submits `io_uring_prep_cancel64` tagged with `TokenCodec.CANCEL`; and `close()` submits `IORING_OP_CLOSE`. CQE processing extracts `buffer_id` on `F_BUFFER`, marks it `Pending` in `RecvRingTracker`, and maps `-cqe->res` (`ECANCELED`, `EAGAIN`, `ENOBUFS`, `ECONNRESET`, `EPIPE`, `EBADF`, `ETIMEDOUT`, etc.) to `IoqError` (with `-ENOBUFS` setting `final = True`).
 - `wait(events, timeout_ns)` reclaims untaken `RecvChunk`s and flushes `buf_ring` returns before entering the kernel, calls `io_uring_submit_and_get_events` when `timeout_ns == 0` (for `IORING_SETUP_DEFER_TASKRUN`) or `io_uring_submit_and_wait_timeout` when `timeout_ns > 0`, drains up to 64 CQEs per batch, and flushes remaining CQEs if `IORING_SQ_CQ_OVERFLOW` is set.
 - `try_cancel_all()` submits `io_uring_prep_cancel` with `IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL` (retrying on SQ-full), and `shutdown(timeout_ns)` (or `Shard.shutdown()`) drains until `in_flight_count() == 0` or deadline, discards `Completed` slots, reclaims chunks, closes tracked fds, and only unregisters/unmaps pools when `in_flight_count() == 0` (skipped on deadline expiry).
+- `register_iowq_max_workers(bounded, unbounded)` caps `io-wq` kernel worker threads via `IORING_REGISTER_IOWQ_MAX_WORKERS`.
+
+### Networking, Echo Server & File I/O (`src/ioq/net.mojo`, `src/ioq/echo.mojo`, `src/ioq/file.mojo`)
+
+- **`StreamDispatcher`, `TcpListener`, `TcpStream` (`src/ioq/net.mojo`):** O(1) token routing, multishot `accept` / `recv` with `-ENOBUFS` paused-fd tracking and re-arming, overload backpressure when `OpTable` capacity is full, and `TcpListener.listen_reuseport` (`SO_REUSEADDR` + `SO_REUSEPORT`).
+- **`EchoServer` (`src/ioq/echo.mojo`):** Zero-copy echo path sending directly from `RecvChunk`s (`send_chunk`) without copying into a `Lease`, dirty-connection flushing, batched CQE draining, and send-timeout cancellation.
+- **File I/O & Durability (`src/ioq/file.mojo`):** `FileTransfer`, `read_all`, and `write_all` using fixed-buffer `READ_FIXED` / `WRITE_FIXED` with short-I/O looping and explicit `SyncMode` (`NONE`, `DATASYNC`, `FULL` via `IORING_OP_FSYNC`).
+
+### Multi-Shard Threading, `MSG_RING` & Coordinator (`src/sys/pthread.mojo`, `src/ioq/msg_ring.mojo`, `src/ioq/coordinator.mojo`)
+
+- **Pthread Pinning (`src/sys/pthread.mojo`):** `cpu_count`, `current_cpu`, `thread_set_affinity`, `thread_is_pinned_to`, `thread_spawn_pinned`, `thread_join`, and `StartupBarrier` (`pthread_barrier_t`).
+- **Cross-Shard `IORING_OP_MSG_RING` Channel (`src/ioq/msg_ring.mojo`):** `ShardRingDirectory` (published before and frozen at `StartupBarrier`), `CrossShardMsg`, `MsgHandler`, and `Shard.send_msg()` / `Shard.send_msg_fd()`. `TokenCodec.MSG` CQEs bypass `OpTable`, waking `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN` shards directly without an `eventfd`.
+- **Multi-Shard Startup/Shutdown Coordinator (`src/ioq/coordinator.mojo`):** `MultiShardCoordinator` binds one `SO_REUSEPORT` + `SO_REUSEADDR` listener fd per shard (`bind_listeners`), coordinates startup via `StartupBarrier`, and broadcasts shutdown via an atomic flag + `IORING_OP_MSG_RING` wakeup (`SHUTDOWN_MSG_TAG`) so every shard runs its own independent 5-step drain and joins back to main.
 
 ### `io_uring` C shim and M0 layer (`c/`, `ioq/`, `src/sys/`)
 
@@ -93,31 +106,53 @@ c/
 ioq/
   ring.mojo, uring_ffi.mojo   M0 io_uring ring wrapper and FFI bindings
 src/
-  sys/liburing.mojo           liburing-ffi declarations
+  sys/
+    liburing.mojo             liburing-ffi, socket, atomic, and MSG_RING bindings
+    pthread.mojo              CPU affinity, pinned pthread spawn/join, StartupBarrier
   ioq/
     errors.mojo               Platform-neutral IoqError codes (Linux / Darwin errno mapping)
     token.mojo                64-bit TokenCodec and wraparound generation counter
-    types.mojo                OpToken, OpKind, Lease, RecvChunk, Event, Backend trait
+    types.mojo                OpToken, OpKind, Lease, RecvChunk, Event, SyncMode, Backend trait
     op_table.mojo             OpTable state machine and slot lifecycle
     lease_pool.mojo           Fixed-slab LeasePool with in-use and generation checks
     recv_pool.mojo            RecvRingTracker for provided buffer rings
-    timer.mojo                TimerQueue min-heap
+    timer.mojo                TimerQueue min-heap and Shard.after() timer callbacks
     sim_backend.mojo          Deterministic SimBackend and SimRng
     uring_backend.mojo        Linux io_uring Backend and ProvidedBufRing
-    shard.mojo                Shard event loop and 5-step shutdown
+    shard.mojo                Shard event loop, cross-shard inbox, and 5-step shutdown
+    net.mojo                  TcpListener (incl. SO_REUSEPORT), TcpStream, StreamDispatcher
+    echo.mojo                 Zero-copy chunk-send EchoServer
+    file.mojo                 FileTransfer, read_all/write_all, SyncMode durability
+    msg_ring.mojo             CrossShardMsg, MsgHandler, ShardRingDirectory
+    coordinator.mojo          MultiShardCoordinator (SO_REUSEPORT + MSG_RING shutdown)
 tests/
-  test_*.mojo                 Unit tests for pools, OpTable, ownership, SimBackend, Shard, shutdown
+  test_*.mojo                 Unit tests for pools, OpTable, ownership, SimBackend, Shard,
+                              shutdown, net, file short-I/O, pthread affinity, MSG_RING, coordinator
+  m2_echo_test.mojo           EchoServer functional integration tests
+  test_echo_stress.mojo       EchoServer stress tests
+  test_uring_file_and_crash.mojo  File I/O and short-deadline shutdown tests
   sim_fuzz.mojo               1,000,000-seed fuzzer with --seed replay
   test_compile_fail.py        Compile-fail checks for linear types and Span lifetimes
   test_pool_aborts.py         Runtime abort-guard checks for LeasePool and RecvRingTracker
   test_sim_backend_aborts.py  Runtime abort-guard checks for SimBackend
+  test_crash_and_shutdown.py  Crash-consistency (SIGKILL) and shutdown-deadline checks
+  stress_m2.py                M2 cancel, ENOBUFS, and RST soak harness
 bench/
   m0_c_baseline.c             M0 C liburing baseline
   m0_mojo_liburing.mojo       M0 Mojo liburing-ffi benchmark
   bench_uring.c/.mojo         Ring throughput benchmarks
+  c_echo_server.c             Single-shard C liburing echo baseline
+  mojo_echo_server.mojo       Single-shard ioq EchoServer baseline
+  mojo_multi_echo_server.mojo Pinned multi-shard SO_REUSEPORT ioq EchoServer
+  echo_bench.c                Multi-threaded epoll load generator (throughput + p50/p99/p99.9)
+  bench_msg_ring_rtt.mojo     Cross-shard MSG_RING round-trip latency benchmark
+  iowq_probe.mojo             io-wq worker thread cap measurement probe
 scripts/
   build_mojo.sh               Compiles C shim and links a Mojo binary against liburing-ffi
   run_m0_bench.sh             Builds and runs the M0 C vs. Mojo comparison
+  run_echo_bench.sh           Pinned single-shard C liburing vs. Mojo ioq echo benchmark
+  run_scaling_bench.sh        1..N/2 core scaling benchmark + MSG_RING RTT
+  run_m2_soak.sh              M2 30-minute / 24-hour soak test runner
 ```
 
 ## Prerequisites
@@ -159,30 +194,38 @@ python3 tests/test_pool_aborts.py
 python3 tests/test_sim_backend_aborts.py
 ```
 
-Build and run the `UringBackend` and M0 `liburing` tests and benchmarks (requires `liburing-ffi`):
+Build and run the `UringBackend`, networking, file I/O, threading, `MSG_RING`, coordinator, and M0 `liburing` tests and benchmarks (requires `liburing-ffi`):
 
 ```bash
-pixi run bash scripts/build_mojo.sh tests/test_uring_backend.mojo build/test_uring_backend
-./build/test_uring_backend
+for f in \
+  tests/test_net.mojo \
+  tests/test_file_short_io.mojo \
+  tests/test_uring_backend.mojo \
+  tests/test_uring_file_and_crash.mojo \
+  tests/test_pthread_affinity.mojo \
+  tests/test_msg_ring.mojo \
+  tests/test_coordinator.mojo; do
+  name="$(basename "$f" .mojo)"
+  pixi run bash scripts/build_mojo.sh "$f" "build/$name"
+  "./build/$name"
+done
+python3 tests/test_crash_and_shutdown.py
 pixi run build-tests
 ./build/test_uring
 bash scripts/run_m0_bench.sh
+bash scripts/run_scaling_bench.sh
 ```
 
-### M2 Stress & Soak Verification (`tests/stress_m2.py`)
+### M2 Stress, Soak & Scaling Results
 
-Run the 30-minute continuous cancel, backpressure, `ENOBUFS`, and `SO_LINGER=0` RST soak test:
+See [docs/TEST_RESULTS.md](docs/TEST_RESULTS.md) for the full unit test matrix, real-kernel multi-core scaling benchmarks (`1–6` pinned cores, up to `1.15M req/s`), cross-shard `MSG_RING` round-trip latencies (`1.38 us` p50), and the 30-minute M2 soak results.
 
-```bash
-./scripts/run_m2_soak.sh --30m-only
-```
-
-- **30-minute soak (passed):**
-  - `SHUTDOWN clean=True` with `accepted=116854`, `closed=116854`, `echoed_bytes=53558855315`
-  - `quiesce_checks=30` (all 30 checks returned `/proc/<pid>/fd=5 == baseline=5`), `max_fds=41`, `client_errs=0`
-  - Workload & fault counts: `rst=35995`, `stall=20702`, `burst=14256`, `echo=45901`, `enobufs=8302570`, `cancelled=20692`, `send_timeouts=20691`, `send_errors=46630`
 - **24-hour exit soak (not yet run):**
   - Deferred for now; can be launched in the background anytime with:
     ```bash
     ./scripts/run_m2_soak.sh --24h-only
     ```
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

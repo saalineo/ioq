@@ -111,6 +111,12 @@ struct MultiShardCoordinator(Movable):
             )
         return fd
 
+    def take_listener_fd(mut self, shard_id: Int) raises -> Int32:
+        """Transfer ownership of `shard_id`'s listener fd to the shard."""
+        var fd = self.listener_fd(shard_id)
+        self._listener_fds[shard_id] = -1
+        return fd
+
     def close_listeners(mut self) -> Int:
         """Close all open per-shard listener FDs managed by the coordinator."""
         var closed = 0
@@ -181,7 +187,7 @@ struct MultiShardCoordinator(Movable):
             )
 
     def broadcast_shutdown_from_shard[
-        B: Backend
+        B: Backend & Movable & Deinitable
     ](self, mut shard: Shard[B]) raises:
         """Set atomic shutdown flag and send `SHUTDOWN_MSG_TAG` to all other shards."""
         self.request_shutdown()
