@@ -1,11 +1,19 @@
 from std.memory import OpaquePointer, Pointer
 from std.testing import assert_equal, assert_false, assert_true
 from src.ioq import (
+    BROKEN_PIPE,
     CANCELLED,
+    CONN_RESET,
+    EOF,
+    IoqError,
     KqueueBackend,
+    NO_BUFS,
     Shard,
     StreamDispatcher,
+    SyncMode,
     TcpListener,
+    read_all,
+    write_all,
 )
 from src.sys import (
     IOQ_KQ_FILE_READ,
@@ -226,7 +234,26 @@ def test_bounded_file_thread_pool() raises:
     print("[PASS] bounded file thread pool write/sync/read + drain")
 
 
+def test_error_mapping_parity() raises:
+    # Verify raw OS errno -> IoqError parity for ECONNRESET, EPIPE, ECANCELED, ENOBUFS
+    assert_equal(IoqError.from_errno(Int32(32)), BROKEN_PIPE)
+    assert_equal(
+        IoqError.from_errno(Int32(104 if not shim_kq_is_supported() else 54)),
+        CONN_RESET,
+    )
+    assert_equal(
+        IoqError.from_errno(Int32(125 if not shim_kq_is_supported() else 89)),
+        CANCELLED,
+    )
+    assert_equal(
+        IoqError.from_errno(Int32(105 if not shim_kq_is_supported() else 55)),
+        NO_BUFS,
+    )
+    print("[PASS] ECONNRESET/EPIPE/ECANCELED/ENOBUFS error mapping parity")
+
+
 def main() raises:
+    test_error_mapping_parity()
     test_kqueue_posix_helpers()
     test_bounded_file_thread_pool()
     test_kqueue_backend_and_cancel()

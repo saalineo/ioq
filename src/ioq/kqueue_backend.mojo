@@ -1,4 +1,5 @@
 from std.memory import OpaquePointer, Pointer
+from std.sys.info import CompilationTarget
 from src.ioq.errors import (
     CANCELLED,
     EOF,
@@ -111,6 +112,8 @@ struct KqueueBackend(Backend, Movable):
     """
 
     comptime WAKE_IDENT: UInt64 = 0x494F_5157_414B_4501
+    comptime RAW_ECANCELED: Int = 125 if CompilationTarget.is_linux() else 89
+    comptime RAW_ENOBUFS: Int = 105 if CompilationTarget.is_linux() else 55
 
     var _kq: Int32
     var _ops: OpTable
@@ -247,12 +250,12 @@ struct KqueueBackend(Backend, Movable):
         mut self,
         token: OpToken,
         res: Int,
-        err: IoqError,
+        raw_errno: Int,
         final: Bool,
     ):
         var flags = UInt32(0) if final else F_MORE
         var ev_opt = self._ops.on_completion(
-            token.raw, res, Int(err.code), flags
+            token.raw, res, raw_errno, flags
         )
         if ev_opt:
             self._local_completions.append(ev_opt.take())
@@ -282,7 +285,7 @@ struct KqueueBackend(Backend, Movable):
         )
         if rc < 0:
             self._pending[idx].clear()
-            self._complete_slot(tok, Int(rc), normalize_errno(-rc), True)
+            self._complete_slot(tok, Int(rc), Int(-rc), True)
         return tok
 
     def receive_stream(mut self, socket: Int32) raises -> OpToken:
@@ -312,7 +315,7 @@ struct KqueueBackend(Backend, Movable):
         )
         if rc < 0:
             self._pending[idx].clear()
-            self._complete_slot(tok, Int(rc), normalize_errno(-rc), True)
+            self._complete_slot(tok, Int(rc), Int(-rc), True)
         return tok
 
     def send(
@@ -345,17 +348,17 @@ struct KqueueBackend(Backend, Movable):
                 Int(length),
             )
             if n > 0:
-                self._complete_slot(tok, n, OK, True)
+                self._complete_slot(tok, n, 0, True)
                 return tok
             if n == 0:
-                self._complete_slot(tok, 0, OK, True)
+                self._complete_slot(tok, 0, 0, True)
                 return tok
             var err = normalize_errno(Int32(-n))
             if err != WOULD_BLOCK:
-                self._complete_slot(tok, n, err, True)
+                self._complete_slot(tok, n, -n, True)
                 return tok
         else:
-            self._complete_slot(tok, 0, OK, True)
+            self._complete_slot(tok, 0, 0, True)
             return tok
 
         self._pending[idx] = KqPendingOp(
@@ -375,7 +378,7 @@ struct KqueueBackend(Backend, Movable):
         )
         if rc < 0:
             self._pending[idx].clear()
-            self._complete_slot(tok, Int(rc), normalize_errno(-rc), True)
+            self._complete_slot(tok, Int(rc), Int(-rc), True)
         return tok
 
     def send_chunk(
@@ -411,17 +414,17 @@ struct KqueueBackend(Backend, Movable):
                 Int(length),
             )
             if n > 0:
-                self._complete_slot(tok, n, OK, True)
+                self._complete_slot(tok, n, 0, True)
                 return tok
             if n == 0:
-                self._complete_slot(tok, 0, OK, True)
+                self._complete_slot(tok, 0, 0, True)
                 return tok
             var err = normalize_errno(Int32(-n))
             if err != WOULD_BLOCK:
-                self._complete_slot(tok, n, err, True)
+                self._complete_slot(tok, n, -n, True)
                 return tok
         else:
-            self._complete_slot(tok, 0, OK, True)
+            self._complete_slot(tok, 0, 0, True)
             return tok
 
         self._pending[idx] = KqPendingOp(
@@ -441,7 +444,7 @@ struct KqueueBackend(Backend, Movable):
         )
         if rc < 0:
             self._pending[idx].clear()
-            self._complete_slot(tok, Int(rc), normalize_errno(-rc), True)
+            self._complete_slot(tok, Int(rc), Int(-rc), True)
         return tok
 
     def take_sent_chunk(mut self, token: OpToken) raises -> RecvChunk:
@@ -504,7 +507,7 @@ struct KqueueBackend(Backend, Movable):
         )
         if rc < 0:
             self._pending[idx].clear()
-            self._complete_slot(tok, Int(rc), normalize_errno(-rc), True)
+            self._complete_slot(tok, Int(rc), Int(-rc), True)
         return tok
 
     def write(
@@ -566,7 +569,7 @@ struct KqueueBackend(Backend, Movable):
         )
         if rc < 0:
             self._pending[idx].clear()
-            self._complete_slot(tok, Int(rc), normalize_errno(-rc), True)
+            self._complete_slot(tok, Int(rc), Int(-rc), True)
         return tok
 
     def sync(
@@ -604,7 +607,7 @@ struct KqueueBackend(Backend, Movable):
         )
         if rc < 0:
             self._pending[idx].clear()
-            self._complete_slot(tok, Int(rc), normalize_errno(-rc), True)
+            self._complete_slot(tok, Int(rc), Int(-rc), True)
         return tok
 
     def cancel(mut self, token: OpToken) raises -> Bool:
@@ -636,7 +639,7 @@ struct KqueueBackend(Backend, Movable):
                 self._pending[idx].armed = False
             self._pending[idx].clear()
 
-        self._complete_slot(token, -1, CANCELLED, True)
+        self._complete_slot(token, -Self.RAW_ECANCELED, Self.RAW_ECANCELED, True)
         _ = shim_kq_trigger_user_wakeup(self._kq, Self.WAKE_IDENT)
         return True
 
@@ -669,9 +672,8 @@ struct KqueueBackend(Backend, Movable):
         if (kev.flags & IOQ_KQ_FLAG_ERROR) != 0:
             self._pending[idx].armed = False
             self._pending[idx].clear()
-            var err = normalize_errno(kev.err)
             var ev_opt = self._ops.on_completion(
-                tok.raw, -Int(kev.err), Int(err.code), UInt32(0)
+                tok.raw, -Int(kev.err), Int(kev.err), UInt32(0)
             )
             if ev_opt:
                 events.append(ev_opt.take())
@@ -694,7 +696,7 @@ struct KqueueBackend(Backend, Movable):
                     self._pending[idx].armed = False
                     self._pending[idx].clear()
                     var ev_opt = self._ops.on_completion(
-                        tok.raw, Int(cfd), Int(err.code), UInt32(0)
+                        tok.raw, Int(cfd), Int(-cfd), UInt32(0)
                     )
                     if ev_opt:
                         events.append(ev_opt.take())
@@ -709,7 +711,7 @@ struct KqueueBackend(Backend, Movable):
                     self._pending[idx].armed = False
                     self._pending[idx].clear()
                     var ev_opt = self._ops.on_completion(
-                        tok.raw, -1, Int(NO_BUFS.code), UInt32(0)
+                        tok.raw, -Self.RAW_ENOBUFS, Self.RAW_ENOBUFS, UInt32(0)
                     )
                     if ev_opt:
                         events.append(ev_opt.take())
@@ -740,7 +742,7 @@ struct KqueueBackend(Backend, Movable):
                     self._pending[idx].armed = False
                     self._pending[idx].clear()
                     var ev_opt = self._ops.on_completion(
-                        tok.raw, 0, Int(EOF.code), UInt32(0)
+                        tok.raw, 0, 0, UInt32(0)
                     )
                     if ev_opt:
                         events.append(ev_opt.take())
@@ -767,7 +769,7 @@ struct KqueueBackend(Backend, Movable):
                     self._pending[idx].armed = False
                     self._pending[idx].clear()
                     var ev_opt = self._ops.on_completion(
-                        tok.raw, n, Int(err.code), UInt32(0)
+                        tok.raw, n, -n, UInt32(0)
                     )
                     if ev_opt:
                         events.append(ev_opt.take())
@@ -818,7 +820,7 @@ struct KqueueBackend(Backend, Movable):
                     self._pending[idx].armed = False
                     self._pending[idx].clear()
                     var ev_opt = self._ops.on_completion(
-                        tok.raw, n, Int(err.code), UInt32(0)
+                        tok.raw, n, -n, UInt32(0)
                     )
                     if ev_opt:
                         events.append(ev_opt.take())
@@ -842,9 +844,8 @@ struct KqueueBackend(Backend, Movable):
             var idx = Int(TokenCodec.decode_index(cqe.token))
             if idx >= 0 and idx < len(self._pending):
                 self._pending[idx].clear()
-            var norm_err = Int(normalize_errno(cqe.err).code) if cqe.err != 0 else 0
             var ev_opt = self._ops.on_completion(
-                cqe.token, Int(cqe.res), norm_err, UInt32(0)
+                cqe.token, Int(cqe.res), Int(cqe.err), UInt32(0)
             )
             if ev_opt:
                 events.append(ev_opt.take())
