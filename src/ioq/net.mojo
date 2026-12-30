@@ -1,6 +1,7 @@
 from src.ioq.errors import NO_BUFS, OK, WOULD_BLOCK, IoqError
 from src.ioq.token import TokenCodec
 from src.ioq.types import Backend, Event, Lease, OpKind, OpToken, RecvChunk
+from src.sys.liburing import shim_tcp_listen_reuseport
 
 
 struct SendOutcome(Copyable, Movable):
@@ -231,6 +232,21 @@ struct TcpListener(Copyable, Movable):
         self.accept_token = None
         self.accept_paused = False
         self.closed = False
+
+    @staticmethod
+    def listen_reuseport(
+        ip: String,
+        port: UInt16,
+        mut out_port: Int32,
+        backlog: Int32 = 128,
+    ) raises -> TcpListener:
+        """Bind a non-blocking TCP listener with `SO_REUSEADDR` and `SO_REUSEPORT`."""
+        var fd = shim_tcp_listen_reuseport(ip, port, backlog, out_port)
+        if fd < 0:
+            raise Error(
+                "TcpListener.listen_reuseport failed with errno " + String(fd)
+            )
+        return TcpListener(fd)
 
     def is_accepting(self) -> Bool:
         return Bool(self.accept_token)

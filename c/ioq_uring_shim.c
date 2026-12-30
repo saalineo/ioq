@@ -396,7 +396,13 @@ int ioq_send_sigint_self(void) {
     return kill(getpid(), SIGINT) < 0 ? -errno : 0;
 }
 
-int ioq_tcp_listen(const char *ip, uint16_t port, int backlog, int *out_port) {
+static int ioq_tcp_listen_impl(
+    const char *ip,
+    uint16_t port,
+    int backlog,
+    int *out_port,
+    int reuseport
+) {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return -errno;
@@ -407,6 +413,13 @@ int ioq_tcp_listen(const char *ip, uint16_t port, int backlog, int *out_port) {
         int err = -errno;
         close(fd);
         return err;
+    }
+    if (reuseport) {
+        if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt)) < 0) {
+            int err = -errno;
+            close(fd);
+            return err;
+        }
     }
 
     struct sockaddr_in addr;
@@ -444,6 +457,36 @@ int ioq_tcp_listen(const char *ip, uint16_t port, int backlog, int *out_port) {
         }
     }
     return fd;
+}
+
+int ioq_tcp_listen(const char *ip, uint16_t port, int backlog, int *out_port) {
+    return ioq_tcp_listen_impl(ip, port, backlog, out_port, 0);
+}
+
+int ioq_tcp_listen_reuseport(
+    const char *ip,
+    uint16_t port,
+    int backlog,
+    int *out_port
+) {
+    return ioq_tcp_listen_impl(ip, port, backlog, out_port, 1);
+}
+
+static int ioq_sock_get_bool_opt(int fd, int optname) {
+    int val = 0;
+    socklen_t len = sizeof(val);
+    if (getsockopt(fd, SOL_SOCKET, optname, &val, &len) < 0) {
+        return -errno;
+    }
+    return val != 0 ? 1 : 0;
+}
+
+int ioq_sock_get_reuseaddr(int fd) {
+    return ioq_sock_get_bool_opt(fd, SO_REUSEADDR);
+}
+
+int ioq_sock_get_reuseport(int fd) {
+    return ioq_sock_get_bool_opt(fd, SO_REUSEPORT);
 }
 
 int ioq_tcp_connect(const char *ip, uint16_t port, int nonblock) {
@@ -758,4 +801,96 @@ int ioq_barrier_wait(void *barrier) {
         return 0;
     }
     return -rc;
+}
+
+int32_t *ioq_atomic_i32_alloc(int32_t initial) {
+    int32_t *ptr = (int32_t *)malloc(sizeof(int32_t));
+    if (!ptr) {
+        return NULL;
+    }
+    __atomic_store_n(ptr, initial, __ATOMIC_RELAXED);
+    return ptr;
+}
+
+void ioq_atomic_i32_free(int32_t *ptr) {
+    free(ptr);
+}
+
+int32_t ioq_atomic_i32_load(const int32_t *ptr) {
+    if (!ptr) {
+        return 0;
+    }
+    return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
+}
+
+void ioq_atomic_i32_store(int32_t *ptr, int32_t val) {
+    if (!ptr) {
+        return;
+    }
+    __atomic_store_n(ptr, val, __ATOMIC_RELEASE);
+}
+
+int32_t ioq_atomic_i32_exchange(int32_t *ptr, int32_t val) {
+    if (!ptr) {
+        return 0;
+    }
+    return __atomic_exchange_n(ptr, val, __ATOMIC_ACQ_REL);
+}
+
+int ioq_msg_ring_broadcast(
+    const int32_t *ring_fds,
+    int count,
+    uint64_t user_data,
+    uint32_t len
+) {
+    if (!ring_fds || count <= 0) {
+        return 0;
+    }
+    unsigned entries = 1;
+    while ((int)entries < count) {
+        entries <<= 1;
+    }
+    if (entries < 4) {
+        entries = 4;
+    }
+
+    struct io_uring ring;
+    int rc = io_uring_queue_init(entries, &ring, 0);
+    if (rc < 0) {
+        return rc;
+    }
+
+    int submitted_targets = 0;
+    for (int i = 0; i < count; i++) {
+        if (ring_fds[i] < 0) {
+            continue;
+        }
+        struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+        if (!sqe) {
+            int sub = io_uring_submit(&ring);
+            if (sub < 0) {
+                io_uring_queue_exit(&ring);
+                return sub;
+            }
+            sqe = io_uring_get_sqe(&ring);
+            if (!sqe) {
+                io_uring_queue_exit(&ring);
+                return -EBUSY;
+            }
+        }
+        io_uring_prep_msg_ring(sqe, ring_fds[i], len, user_data, 0);
+        io_uring_sqe_set_data64(sqe, (uint64_t)(i + 1));
+        submitted_targets++;
+    }
+
+    if (submitted_targets > 0) {
+        int sub = io_uring_submit_and_wait(&ring, (unsigned)submitted_targets);
+        if (sub < 0) {
+            io_uring_queue_exit(&ring);
+            return sub;
+        }
+    }
+
+    io_uring_queue_exit(&ring);
+    return 0;
 }

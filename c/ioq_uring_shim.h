@@ -154,6 +154,14 @@ const char *ioq_strerror_neg(int neg_errno);
 
 /* TCP socket & SIGINT helpers */
 int ioq_tcp_listen(const char *ip, uint16_t port, int backlog, int *out_port);
+int ioq_tcp_listen_reuseport(
+    const char *ip,
+    uint16_t port,
+    int backlog,
+    int *out_port
+);
+int ioq_sock_get_reuseaddr(int fd);
+int ioq_sock_get_reuseport(int fd);
 int ioq_tcp_connect(const char *ip, uint16_t port, int nonblock);
 int ioq_tcp_set_nodelay(int fd, int enable);
 int ioq_tcp_set_linger_rst(int fd);
@@ -192,6 +200,21 @@ int ioq_thread_join(uint64_t tid, void **out_ret);
 void *ioq_barrier_alloc(unsigned int count);
 void ioq_barrier_free(void *barrier);
 int ioq_barrier_wait(void *barrier);
+
+/* Atomic i32 flag helpers for cross-thread shutdown coordination */
+int32_t *ioq_atomic_i32_alloc(int32_t initial);
+void ioq_atomic_i32_free(int32_t *ptr);
+int32_t ioq_atomic_i32_load(const int32_t *ptr);
+void ioq_atomic_i32_store(int32_t *ptr, int32_t val);
+int32_t ioq_atomic_i32_exchange(int32_t *ptr, int32_t val);
+
+/* Control-ring MSG_RING broadcast helper */
+int ioq_msg_ring_broadcast(
+    const int32_t *ring_fds,
+    int count,
+    uint64_t user_data,
+    uint32_t len
+);
 
 #ifdef __cplusplus
 }

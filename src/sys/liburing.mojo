@@ -881,6 +881,28 @@ def shim_tcp_listen(
     return rc
 
 
+def shim_tcp_listen_reuseport(
+    ip: String,
+    port: UInt16,
+    backlog: Int32,
+    mut out_port: Int32,
+) -> Int32:
+    var s_z = ip + "\0"
+    var rc = external_call["ioq_tcp_listen_reuseport", c_int](
+        s_z.as_bytes().unsafe_ptr(), port, c_int(backlog), Pointer(to=out_port)
+    )
+    _ = s_z^
+    return rc
+
+
+def shim_sock_get_reuseaddr(fd: Int32) -> Int32:
+    return external_call["ioq_sock_get_reuseaddr", c_int](c_int(fd))
+
+
+def shim_sock_get_reuseport(fd: Int32) -> Int32:
+    return external_call["ioq_sock_get_reuseport", c_int](c_int(fd))
+
+
 def shim_tcp_connect(
     ip: String,
     port: UInt16,
@@ -990,3 +1012,40 @@ def shim_sleep_ms(ms: Int32):
 
 def shim_count_open_fds() -> Int32:
     return external_call["ioq_count_open_fds", c_int]()
+
+
+def shim_atomic_i32_alloc(
+    initial: Int32,
+) -> Optional[OpaquePointer[MutUntrackedOrigin]]:
+    return external_call[
+        "ioq_atomic_i32_alloc", Optional[OpaquePointer[MutUntrackedOrigin]]
+    ](c_int(initial))
+
+
+def shim_atomic_i32_free(ptr: OpaquePointer[MutUntrackedOrigin]):
+    external_call["ioq_atomic_i32_free", NoneType](ptr)
+
+
+def shim_atomic_i32_load(ptr: OpaquePointer[MutAnyOrigin]) -> Int32:
+    return external_call["ioq_atomic_i32_load", c_int](ptr)
+
+
+def shim_atomic_i32_store(ptr: OpaquePointer[MutAnyOrigin], val: Int32):
+    external_call["ioq_atomic_i32_store", NoneType](ptr, c_int(val))
+
+
+def shim_atomic_i32_exchange(
+    ptr: OpaquePointer[MutAnyOrigin], val: Int32
+) -> Int32:
+    return external_call["ioq_atomic_i32_exchange", c_int](ptr, c_int(val))
+
+
+def shim_msg_ring_broadcast(
+    ring_fds: Pointer[Int32, ImmAnyOrigin],
+    count: Int32,
+    user_data: UInt64,
+    payload_len: UInt32,
+) -> Int32:
+    return external_call["ioq_msg_ring_broadcast", c_int](
+        ring_fds, c_int(count), user_data, c_uint(payload_len)
+    )

@@ -68,3 +68,7 @@ from src.ioq.msg_ring import (
     MsgHandler,
     ShardRingDirectory,
 )
+from src.ioq.coordinator import (
+    MultiShardCoordinator,
+    SHUTDOWN_MSG_TAG,
+)
