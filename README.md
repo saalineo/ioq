@@ -218,7 +218,7 @@ bash scripts/run_scaling_bench.sh
 
 ### M2 Stress, Soak & Scaling Results
 
-See [docs/TEST_RESULTS.md](docs/TEST_RESULTS.md) for the full unit test matrix, real-kernel multi-core scaling benchmarks (`1–6` pinned cores, up to `1.15M req/s`), cross-shard `MSG_RING` round-trip latencies (`1.38 us` p50), and the 30-minute M2 soak results.
+See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) for the developer guide (linear ownership, `Shard` event loop, TCP/file APIs, and multi-shard `SO_REUSEPORT` + `MSG_RING` setup) and [docs/TEST_RESULTS.md](docs/TEST_RESULTS.md) for the full unit test matrix, real-kernel multi-core scaling benchmarks (`1–6` pinned cores, up to `1.15M req/s`), cross-shard `MSG_RING` round-trip latencies (`1.38 us` p50), and the 30-minute M2 soak results.
 
 - **24-hour exit soak (not yet run):**
   - Deferred for now; can be launched in the background anytime with:

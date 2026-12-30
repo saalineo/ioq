@@ -9,8 +9,9 @@ version = "0.1.0"
 build-shim = """
 mkdir -p build &&
 cc -O2 -Wall -Wextra -Werror -fPIC -c c/ioq_uring_shim.c -o build/ioq_uring_shim.o &&
-ar rcs build/libioq_shim.a build/ioq_uring_shim.o &&
-cc -shared -o build/libioq_shim.so build/ioq_uring_shim.o $(pkg-config --libs liburing-ffi)
+cc -O2 -Wall -Wextra -Werror -fPIC -c c/ioq_kqueue_shim.c -o build/ioq_kqueue_shim.o &&
+ar rcs build/libioq_shim.a build/ioq_uring_shim.o build/ioq_kqueue_shim.o &&
+cc -shared -o build/libioq_shim.so build/ioq_uring_shim.o build/ioq_kqueue_shim.o $(pkg-config --libs liburing-ffi)
 """
 build-tests = { cmd = "bash scripts/build_mojo.sh tests/test_uring.mojo build/test_uring", depends-on = ["build-shim"] }
 test-compile-fail = "python3 tests/test_compile_fail.py"
