@@ -103,11 +103,14 @@ The `c/` directory contains `ioq_uring_shim.c` and `ioq_uring_shim.h`, which wra
 ## Repository layout
 
 ```
+main.mojo                     Minimal Mojo entrypoint
 assets/
   logo.svg                    Project logo
 c/
   ioq_uring_shim.h/.c         liburing-ffi C shim and struct layout verification
   ioq_kqueue_shim.h/.c        macOS/BSD kqueue, EVFILT_USER, and bounded file pool shim
+examples/
+  echo_server.mojo            Standalone CLI EchoServer example (port arg, SIGINT drain)
 ioq/
   ring.mojo, uring_ffi.mojo   M0 io_uring ring wrapper and FFI bindings
 src/
@@ -149,6 +152,7 @@ bench/
   m0_mojo_liburing.mojo       M0 Mojo liburing-ffi benchmark
   bench_uring.c/.mojo         Ring throughput benchmarks
   c_echo_server.c             Single-shard C liburing echo baseline
+  churn_client.c              Connection-churn load client used by leak/soak checks
   mojo_echo_server.mojo       Single-shard ioq EchoServer baseline
   mojo_multi_echo_server.mojo Pinned multi-shard SO_REUSEPORT ioq EchoServer
   echo_bench.c                Multi-threaded epoll load generator (throughput + p50/p99/p99.9)
@@ -156,10 +160,19 @@ bench/
   iowq_probe.mojo             io-wq worker thread cap measurement probe
 scripts/
   build_mojo.sh               Compiles C shim and links a Mojo binary against liburing-ffi
+  test_compile_fail.sh        Runs the 16 negative compile-fail tests in tests/compile_fail/
   run_m0_bench.sh             Builds and runs the M0 C vs. Mojo comparison
   run_echo_bench.sh           Pinned single-shard C liburing vs. Mojo ioq echo benchmark
+  run_echo_bench_matrix.sh    Single-shard echo benchmark matrix across connection counts
   run_scaling_bench.sh        1..N/2 core scaling benchmark + MSG_RING RTT
   run_m2_soak.sh              M2 30-minute / 24-hour soak test runner
+  run_ab_decision.sh          A/B benchmark comparison script
+  run_phase1.sh               Phase 1 echo benchmark script
+  run_phase_a_alternating.sh  Phase A alternating C/Mojo echo benchmark script
+  run_phase_d_main.sh         Phase D main benchmark script
+  run_phase_d_extra.sh        Phase D 10k-churn RSS leak check script
+  run_final_64b_4kb.sh        Final 64B and 4KB echo benchmark runner
+  run_final_16kb.sh           Final 16KB echo benchmark runner
 ```
 
 ## Prerequisites
@@ -197,11 +210,12 @@ Run the compile-fail and runtime abort-guard suites:
 
 ```bash
 pixi run test-compile-fail
+bash scripts/test_compile_fail.sh
 python3 tests/test_pool_aborts.py
 python3 tests/test_sim_backend_aborts.py
 ```
 
-Build and run the `UringBackend`, networking, file I/O, threading, `MSG_RING`, coordinator, and M0 `liburing` tests and benchmarks (requires `liburing-ffi`):
+Build and run the `UringBackend`, networking, file I/O, threading, `MSG_RING`, coordinator, and M0 `liburing` tests, examples, and benchmarks (requires `liburing-ffi`; `pixi.toml` also provides `build-shim`, `build-tests`, `build-bench-c`, `build-bench-mojo`, and `build-all` tasks):
 
 ```bash
 for f in \
@@ -212,7 +226,9 @@ for f in \
   tests/test_pthread_affinity.mojo \
   tests/test_msg_ring.mojo \
   tests/test_coordinator.mojo \
-  tests/test_kqueue_backend.mojo; do
+  tests/test_kqueue_backend.mojo \
+  tests/m2_echo_test.mojo \
+  tests/test_echo_stress.mojo; do
   name="$(basename "$f" .mojo)"
   pixi run bash scripts/build_mojo.sh "$f" "build/$name"
   "./build/$name"
@@ -220,8 +236,16 @@ done
 python3 tests/test_crash_and_shutdown.py
 pixi run build-tests
 ./build/test_uring
+pixi run bash scripts/build_mojo.sh examples/echo_server.mojo build/echo_server
+./build/echo_server 7000
 bash scripts/run_m0_bench.sh
 bash scripts/run_scaling_bench.sh
+```
+
+To build the stress server used by `tests/stress_m2.py` and `scripts/run_m2_soak.sh`:
+
+```bash
+pixi run bash scripts/build_mojo.sh tests/stress_server.mojo build/stress_server
 ```
 
 ### M2 Stress, Soak & Scaling Results

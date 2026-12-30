@@ -49,7 +49,7 @@ pixi run bash scripts/build_mojo.sh path/to/your_app.mojo build/your_app
   2. Read borrowed bytes: `var data = shard.chunk_bytes(chunk)`
   3. Either return directly: `shard.return_chunk(chunk^)` **or** pass directly to zero-copy send (`backend.send_chunk(fd, chunk^)` / `StreamDispatcher.send_chunk(...)`), which returns the buffer to the ring when the send completes.
 
-> **Rule of thumb:** Never let a `Lease` or `RecvChunk` fall out of scope or cross an early `return` without being moved (`^`) into a `submit_*`, `return_*`, or `send_chunk` call. The Mojo compiler will reject it (see `tests/compile_fail/` for 18 examples).
+> **Rule of thumb:** Never let a `Lease` or `RecvChunk` fall out of scope or cross an early `return` without being moved (`^`) into a `submit_*`, `return_*`, or `send_chunk` call. The Mojo compiler will reject it (see the 16 examples in `tests/compile_fail/` and the 18 cases in `tests/test_compile_fail.py`).
 
 ---
 
@@ -59,10 +59,10 @@ pixi run bash scripts/build_mojo.sh path/to/your_app.mojo build/your_app
 
 ### Minimal `SimBackend` Shard
 ```mojo
-from src.ioq import Shard, SimBackend, TimerCallback
+from src.ioq import OpToken, Shard, SimBackend
 
-def on_timer():
-    print("timer fired!")
+def on_timer(timer_id: UInt64, token: OpToken):
+    print("timer fired:", timer_id)
 
 def main() raises:
     var shard = Shard[SimBackend](num_buffers=8, buffer_size=4096, op_capacity=32)
@@ -75,6 +75,13 @@ def main() raises:
     assert(report.completed_cleanly)
     shard^.close()
 ```
+
+`SimBackend` also accepts `seed`, `simulate_zc`, `max_delay`, `max_recv_chunks`, and `cancel_all_sq_full_retries` to deterministically exercise `SEND_ZC` (`F_MORE`/`F_NOTIF`), cancel races, short I/O, and `-ENOBUFS`.
+
+### `Shard` Operations, Tasks & Handlers
+- **Submissions & cancellation:** `submit_send`, `submit_read`, `submit_write`, `submit_sync`, and `cancel(token)`.
+- **Task & completion routing:** `enqueue_task(...)` queues ready tasks for `tick()` (which returns `TickStats`), while `register_op_task(token, task_id)` and `register_op_handler(token, handler)` route completions back to tasks or callbacks.
+- **Shutdown report:** `shard.shutdown(timeout_ns)` returns a `ShutdownReport` (`completed_cleanly`, `cancel_all_retries`, `wait_iterations`, `completions_dispatched`, `remaining_in_flight`, `discarded_completed`, `reclaimed_chunks`, `closed_fds`, `pools_freed`).
 
 ### Real-Kernel `UringBackend` Shard
 ```mojo
@@ -89,6 +96,9 @@ def main() raises:
         num_recv_chunks=256,
         recv_chunk_size=4096,
     )
+    # Optional: cap kernel io-wq bounded/unbounded worker threads
+    ub.register_iowq_max_workers(bounded=UInt32(4), unbounded=UInt32(4))
+
     var shard = Shard[UringBackend](ub^, num_buffers=128, buffer_size=4096)
 
     # Run event loop ticks...
@@ -105,6 +115,23 @@ def main() raises:
 ```
 
 > **Thread affinity rule:** `UringBackend` uses `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`. Construct and use each `UringBackend` / `Shard[UringBackend]` strictly on the single OS thread that owns it.
+
+### macOS/BSD `KqueueBackend`
+`KqueueBackend` (`src/ioq/kqueue_backend.mojo`, `c/ioq_kqueue_shim.c`) implements `Backend` on macOS/BSD using `kqueue`/`kevent` (`EVFILT_READ`, `EVFILT_WRITE`, `EVFILT_USER` wakeup) and a bounded `pthread` worker pool for `pread`/`pwrite`/`fsync`/`F_FULLFSYNC`:
+```mojo
+from src.ioq import KqueueBackend, Shard
+
+var kb = KqueueBackend(
+    op_capacity=512,
+    num_leases=128,
+    lease_size=4096,
+    num_recv_chunks=256,
+    recv_chunk_size=4096,
+    file_threads=4,
+)
+var shard = Shard[KqueueBackend](kb^, num_buffers=128, buffer_size=4096)
+```
+On Linux, `c/ioq_kqueue_shim.c` provides `-ENOSYS` stubs for `kqueue` syscalls while the bounded file pool compiles and runs portably.
 
 ---
 
@@ -128,7 +155,7 @@ def main() raises:
     var clean = server.run_until_sigint()
     print("clean=", clean, "accepted=", server.total_accepted)
 ```
-To attach `EchoServer` to an existing `SO_REUSEPORT` listener fd, pass `existing_listener_fd=lfd, existing_port=bound_port`.
+To attach `EchoServer` to an existing `SO_REUSEPORT` listener fd, pass `existing_listener_fd=lfd, existing_port=bound_port`. See `examples/echo_server.mojo` for a runnable CLI server (`pixi run bash scripts/build_mojo.sh examples/echo_server.mojo build/echo_server`).
 
 ---
 
@@ -139,11 +166,26 @@ Use `FileTransfer`, `read_all`, and `write_all` with explicit `SyncMode`:
 - `SyncMode.DATASYNC` — `IORING_OP_FSYNC` with `IORING_FSYNC_DATASYNC`
 - `SyncMode.FULL` — full `IORING_OP_FSYNC`
 
-`FileTransfer` automatically loops on short reads/writes while preserving `Lease` ownership across retries.
+`FileTransfer` tracks `file_offset` and `buf_offset` across partial completions, automatically reclaiming and resubmitting the same `Lease` until all bytes are transferred, EOF is reached, or a fatal error occurs. Both `read_all` and `write_all` return the `Lease` and populate a `FileIoOutcome` (`completed`, `resubmitted`, `eof`, `bytes_transferred`, `total_transferred`, `resubmits`, `error`):
+
+```mojo
+from src.ioq import FileIoOutcome, OK, read_all, write_all
+
+var outcome = FileIoOutcome(False, False, False, 0, 0, 0, OK)
+lease = write_all(backend, fd, lease^, UInt32(len_bytes), UInt64(0), outcome)
+lease = read_all(backend, fd, lease^, UInt32(len_bytes), UInt64(0), outcome)
+```
 
 ---
 
-## 7. Multi-Shard Architecture (`SO_REUSEPORT` + `MSG_RING` + Pinned Threads)
+## 7. Error Handling (`src/ioq/errors.mojo`)
+
+`Backend` completions and helpers normalize platform `errno` values (via `normalize_errno`) into `IoqError` constants:
+- `OK`, `CANCELLED`, `WOULD_BLOCK`, `EOF`, `BAD_FD`, `NO_BUFS`, `CONN_RESET`, `BROKEN_PIPE`, `TIMED_OUT`, `INVALID_ARG`, `IO_ERROR`.
+
+---
+
+## 8. Multi-Shard Architecture (`SO_REUSEPORT` + `MSG_RING` + Pinned Threads)
 
 `MultiShardCoordinator` (`src/ioq/coordinator.mojo`) ties together:
 1. Per-shard `SO_REUSEPORT` + `SO_REUSEADDR` listeners (`bind_listeners`).
@@ -204,15 +246,18 @@ On the `main` thread:
 
 > **Important Mojo ASAP Lifetime Note:** When passing `Pointer(to=coord)` or `Pointer(to=ctxs[i])` to worker threads, ensure `coord` and `ctxs` are referenced *after* `thread_join(...)` (or used in `broadcast_shutdown()` / result aggregation after `thread_join`) so Mojo's ASAP destruction does not run `__deinit__` on `coord` before the worker threads finish.
 
-### Cross-Shard Messaging (`Shard.send_msg`)
+### Cross-Shard Messaging (`Shard.send_msg` / `Shard.send_msg_fd`)
 Once `shard.set_ring_directory(coord.ring_directory_ptr())` is attached after `wait_startup_barrier()`:
-- Send a message: `_ = shard.send_msg(target_shard_id=1, payload_len=UInt32(0), tag=UInt32(42))`
+- Send by shard ID: `_ = shard.send_msg(target_shard_id=1, payload_len=UInt32(0), tag=UInt32(42))` (or directly by ring fd via `shard.send_msg_fd(...)`).
 - Receive messages: drain `var msgs = shard.drain_inbox()` (or register `shard.set_msg_handler(fn)`).
 - `TokenCodec.MSG` CQEs bypass `OpTable`, so cross-shard notifications never consume operation slots or block `in_flight_count() == 0` during shutdown.
 
+### Pthread & Affinity Helpers (`src/sys/pthread.mojo`)
+In addition to `thread_spawn_pinned` and `thread_join`, `src/sys/pthread.mojo` exports `cpu_count()`, `current_cpu()`, `thread_set_affinity(core_id)`, `thread_is_pinned_to(core_id)`, `thread_spawn(...)`, and `StartupBarrier`.
+
 ---
 
-## 8. Troubleshooting
+## 9. Troubleshooting
 
 | Symptom | Likely Cause | Fix |
 |---|---|---|
