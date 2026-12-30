@@ -221,6 +221,10 @@ int ioq_kq_accept(int listener_fd) {
         close(cfd);
         return rc;
     }
+#ifdef SO_NOSIGPIPE
+    int opt = 1;
+    (void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &opt, sizeof(opt));
+#endif
     return cfd;
 }
 

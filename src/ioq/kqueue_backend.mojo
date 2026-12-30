@@ -308,23 +308,22 @@ struct KqueueBackend(Backend, Movable):
         var buf_ptr = self._leases._storage.unsafe_ptr().unsafe_offset(
             l_idx * self._leases.lease_size()
         )
-        var sent_now: Int = 0
         if length > 0:
             var n = shim_kq_send(
                 socket,
                 OpaquePointer[ImmAnyOrigin](unsafe_from_address=Int(buf_ptr)),
                 Int(length),
             )
-            if n >= 0:
-                sent_now = n
-                if sent_now == Int(length):
-                    self._complete_slot(tok, sent_now, OK, True)
-                    return tok
-            else:
-                var err = normalize_errno(Int32(-n))
-                if err != WOULD_BLOCK:
-                    self._complete_slot(tok, n, err, True)
-                    return tok
+            if n > 0:
+                self._complete_slot(tok, n, OK, True)
+                return tok
+            if n == 0:
+                self._complete_slot(tok, 0, OK, True)
+                return tok
+            var err = normalize_errno(Int32(-n))
+            if err != WOULD_BLOCK:
+                self._complete_slot(tok, n, err, True)
+                return tok
         else:
             self._complete_slot(tok, 0, OK, True)
             return tok
@@ -335,7 +334,7 @@ struct KqueueBackend(Backend, Movable):
             filter=IOQ_KQ_FILTER_WRITE,
             armed=True,
             length=length,
-            sent_or_done=UInt32(sent_now),
+            sent_or_done=0,
             buf_offset=0,
             file_offset=0,
             is_chunk_send=False,
@@ -375,23 +374,22 @@ struct KqueueBackend(Backend, Movable):
         var buf_ptr = self._recv_storage.unsafe_ptr().unsafe_offset(
             Int(c_id) * self._chunk_size + Int(offset)
         )
-        var sent_now: Int = 0
         if length > 0:
             var n = shim_kq_send(
                 socket,
                 OpaquePointer[ImmAnyOrigin](unsafe_from_address=Int(buf_ptr)),
                 Int(length),
             )
-            if n >= 0:
-                sent_now = n
-                if sent_now == Int(length):
-                    self._complete_slot(tok, sent_now, OK, True)
-                    return tok
-            else:
-                var err = normalize_errno(Int32(-n))
-                if err != WOULD_BLOCK:
-                    self._complete_slot(tok, n, err, True)
-                    return tok
+            if n > 0:
+                self._complete_slot(tok, n, OK, True)
+                return tok
+            if n == 0:
+                self._complete_slot(tok, 0, OK, True)
+                return tok
+            var err = normalize_errno(Int32(-n))
+            if err != WOULD_BLOCK:
+                self._complete_slot(tok, n, err, True)
+                return tok
         else:
             self._complete_slot(tok, 0, OK, True)
             return tok
@@ -402,7 +400,7 @@ struct KqueueBackend(Backend, Movable):
             filter=IOQ_KQ_FILTER_WRITE,
             armed=True,
             length=length,
-            sent_or_done=UInt32(sent_now),
+            sent_or_done=0,
             buf_offset=offset,
             file_offset=0,
             is_chunk_send=True,
@@ -706,20 +704,13 @@ struct KqueueBackend(Backend, Movable):
                 rem,
             )
             if n >= 0:
-                done += n
-                self._pending[idx].sent_or_done = UInt32(done)
-                if done >= total_len:
-                    self._pending[idx].armed = False
-                    self._pending[idx].clear()
-                    var ev_opt = self._ops.on_completion(
-                        tok.raw, done, 0, UInt32(0)
-                    )
-                    if ev_opt:
-                        events.append(ev_opt.take())
-                else:
-                    _ = shim_kq_register_write(
-                        self._kq, sfd, tok.raw, oneshot=True
-                    )
+                self._pending[idx].armed = False
+                self._pending[idx].clear()
+                var ev_opt = self._ops.on_completion(
+                    tok.raw, n, 0, UInt32(0)
+                )
+                if ev_opt:
+                    events.append(ev_opt.take())
             else:
                 var err = normalize_errno(Int32(-n))
                 if err == WOULD_BLOCK:
