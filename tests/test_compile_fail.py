@@ -210,7 +210,7 @@ def main() raises:
     Case(
         name="span_cannot_escape_into_outer_origin",
         should_compile=False,
-        expected_error_substrings=("origin_of", "cannot implicitly convert"),
+        expected_error_substrings=("origin_of", "inner_chunk", "outer_chunk"),
         body="""\
 def test_escape(cond: Bool) raises:
     var outer = BufferHandle(4096)
