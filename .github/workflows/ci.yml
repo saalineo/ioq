@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install liburing-dev
+        run: sudo apt-get update && sudo apt-get install -y liburing-dev pkg-config
+
+      - uses: prefix-dev/setup-pixi@v0.8.8
+        with:
+          pixi-version: latest
+
+      - name: Run core simulator unit tests
+        run: |
+          for f in \
+            tests/test_token_and_errors.mojo \
+            tests/test_lease_and_recv_pool.mojo \
+            tests/test_op_table.mojo \
+            tests/test_ownership.mojo \
+            tests/test_sim_backend.mojo \
+            tests/test_shard_and_timer.mojo \
+            tests/test_shutdown.mojo; do
+            pixi run mojo -I . "$f"
+          done
+
+      - name: Run 1M-seed simulator fuzzer
+        run: |
+          mkdir -p build
+          pixi run mojo build -I . tests/sim_fuzz.mojo -o build/sim_fuzz
+          ./build/sim_fuzz
+
+      - name: Run compile-fail suites
+        run: |
+          pixi run bash scripts/test_compile_fail.sh
+          pixi run test-compile-fail
+
+      - name: Run runtime abort-guard suites
+        run: |
+          pixi run python3 tests/test_pool_aborts.py
+          pixi run python3 tests/test_sim_backend_aborts.py
+
+      - name: Build shim and run backend/coordinator tests (skips kernel io_uring if seccomp-restricted)
+        run: |
+          pixi run build-shim
+          for f in \
+            tests/test_net.mojo \
+            tests/test_file_short_io.mojo \
+            tests/test_kqueue_backend.mojo \
+            tests/test_uring_backend.mojo \
+            tests/test_pthread_affinity.mojo \
+            tests/test_msg_ring.mojo \
+            tests/test_coordinator.mojo; do
+            name="$(basename "$f" .mojo)"
+            pixi run bash scripts/build_mojo.sh "$f" "build/$name"
+            "./build/$name"
+          done

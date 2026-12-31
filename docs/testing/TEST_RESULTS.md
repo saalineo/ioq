@@ -21,7 +21,7 @@ Verified with `pixi run mojo -I . <file>` and `scripts/build_mojo.sh`:
 | `tests/test_coordinator.mojo` | `SO_REUSEPORT` + `SO_REUSEADDR` across 4 shards, `MultiShardCoordinator[SimBackend]` 3-shard startup barrier & drain (2/2 non-kernel checks PASS; real-kernel subtest skips when `io_uring_setup` is restricted) | PASS |
 | `tests/sim_fuzz.mojo` | 1,000,000-seed deterministic simulator fuzzer (`build/sim_fuzz`) | PASS (1,000,000/1,000,000 seeds) |
 | `scripts/test_compile_fail.sh` | Compile-time linear ownership & `Span` lifetime rejection (`tests/compile_fail/`, `16/16` cases) | PASS |
-| `tests/test_compile_fail.py` | Self-contained compile-fail ownership checks (`17/18` on Mojo `1.3.0`; `span_cannot_escape_into_outer_origin` fails substring `'identical'` due to updated Mojo error wording) | 17/18 PASS |
+| `tests/test_compile_fail.py` | Compile-time linear ownership & `Span` lifetime rejection (`18/18` compile-fail cases) | PASS |
 | `tests/test_pool_aborts.py` | `LeasePool` & `RecvRingTracker` runtime abort guards (`11/11` cases) | PASS |
 | `tests/test_sim_backend_aborts.py` | `SimBackend` capacity/shutdown/stale-chunk runtime abort guards (`9/9` cases) | PASS |
 | `tests/test_pthread_affinity.mojo` | CPU count, `thread_spawn_pinned`, `thread_is_pinned_to`, `StartupBarrier` (`io_uring` subtest skips when `io_uring_setup` is restricted) | PASS |
