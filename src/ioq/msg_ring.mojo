@@ -1,5 +1,12 @@
+from std.memory import OpaquePointer
 from src.ioq.token import TokenCodec
 from src.ioq.types import Event
+from src.sys.liburing import (
+    shim_atomic_i32_alloc,
+    shim_atomic_i32_free,
+    shim_atomic_i32_load,
+    shim_atomic_i32_store,
+)
 
 
 @fieldwise_init
@@ -69,23 +76,39 @@ struct ShardRingDirectory(Movable):
     """
 
     var _ring_fds: List[Int32]
-    var _frozen: Bool
+    var _frozen_flag: Optional[OpaquePointer[MutUntrackedOrigin]]
 
     def __init__(out self, num_shards: Int) raises:
         if num_shards <= 0:
             raise Error("ShardRingDirectory num_shards must be positive")
+        var flag_ptr = shim_atomic_i32_alloc(0)
+        if not flag_ptr:
+            raise Error("ShardRingDirectory: ioq_atomic_i32_alloc failed")
         self._ring_fds = List[Int32](length=num_shards, fill=-1)
-        self._frozen = False
+        self._frozen_flag = flag_ptr
+
+    def __deinit__(deinit self):
+        if self._frozen_flag:
+            shim_atomic_i32_free(self._frozen_flag.unsafe_value())
 
     def num_shards(self) -> Int:
         return len(self._ring_fds)
 
     def is_frozen(self) -> Bool:
-        return self._frozen
+        if not self._frozen_flag:
+            return True
+        return (
+            shim_atomic_i32_load(
+                self._frozen_flag.unsafe_value().unsafe_origin_cast[
+                    MutAnyOrigin
+                ]()
+            )
+            != 0
+        )
 
     def publish_ring_fd(mut self, shard_id: Int, fd: Int32) raises:
         """Publish `fd` for `shard_id` before the startup barrier."""
-        if self._frozen:
+        if self.is_frozen():
             raise Error("ShardRingDirectory is frozen (read-only)")
         if shard_id < 0 or shard_id >= len(self._ring_fds):
             raise Error(
@@ -99,7 +122,13 @@ struct ShardRingDirectory(Movable):
 
     def freeze(mut self):
         """Mark the directory read-only after all shards hit the startup barrier."""
-        self._frozen = True
+        if self._frozen_flag:
+            shim_atomic_i32_store(
+                self._frozen_flag.unsafe_value().unsafe_origin_cast[
+                    MutAnyOrigin
+                ](),
+                Int32(1),
+            )
 
     def ring_fd(self, target_shard_id: Int) raises -> Int32:
         """Return the published `ring_fd` for `target_shard_id`."""

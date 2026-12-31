@@ -134,8 +134,7 @@ struct MultiShardCoordinator(Movable):
     def wait_startup_barrier(mut self) raises -> Bool:
         """Wait for all shards at the startup barrier and freeze `ring_dir`."""
         var is_serial = self.startup_barrier.wait()
-        if is_serial:
-            self.ring_dir.freeze()
+        self.ring_dir.freeze()
         return is_serial
 
     def ring_directory_ptr(self) -> Pointer[ShardRingDirectory, ImmAnyOrigin]:
