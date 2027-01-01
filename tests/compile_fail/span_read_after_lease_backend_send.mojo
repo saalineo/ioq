@@ -1,4 +1,4 @@
-from src.ioq import Backend, Event, Lease, OpToken, Shard
+from src.ioq import Backend, Event, Lease, OpToken, Shard, SimBackend
 
 
 struct StubBackend(Backend, Movable):
@@ -31,7 +31,7 @@ struct StubBackend(Backend, Movable):
         return 0
 
 
-def send_and_read_span[B: Backend](mut backend: B, mut shard: Shard) raises:
+def send_and_read_span[B: Backend, SB: Backend & Movable & Deinitable](mut backend: B, mut shard: Shard[SB]) raises:
     var lease = shard.acquire_lease()
     var span = shard.lease_bytes(lease)
     span[0] = 0x7F
@@ -42,5 +42,5 @@ def send_and_read_span[B: Backend](mut backend: B, mut shard: Shard) raises:
 
 def main() raises:
     var backend = StubBackend()
-    var shard = Shard(num_buffers=2, buffer_size=64)
+    var shard = Shard[SimBackend].sim(num_buffers=2, buffer_size=64)
     send_and_read_span(backend, shard)

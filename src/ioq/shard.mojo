@@ -4,10 +4,13 @@ from src.ioq.sim_backend import SimBackend
 from src.ioq.timer import TimerCallback, TimerEntry, TimerQueue
 from src.ioq.token import TokenCodec
 from src.ioq.types import Backend, Event, Lease, OpToken, RecvChunk, SyncMode
+from src.ioq.uring_backend import UringBackend
 
 
 comptime TaskCallback = def(UInt64) thin -> None
 comptime OpHandler = def(Event) thin -> None
+comptime SYSTEM_MSG_TAG_MIN: UInt32 = 0xFFFF_FFF0
+comptime SYSTEM_MSG_TAG_MAX: UInt32 = 0xFFFF_FFFF
 
 
 def _noop_task_cb(task_id: UInt64):
@@ -137,6 +140,8 @@ struct ShutdownReport(Copyable, Equatable, Movable):
     var reclaimed_chunks: Int
     var closed_fds: Int
     var pools_freed: Bool
+    var stuck_tokens: List[OpToken]
+    var stuck_fds: List[Int32]
 
     def __init__(
         out self,
@@ -149,6 +154,8 @@ struct ShutdownReport(Copyable, Equatable, Movable):
         reclaimed_chunks: Int = 0,
         closed_fds: Int = 0,
         pools_freed: Bool = False,
+        var stuck_tokens: List[OpToken] = List[OpToken](),
+        var stuck_fds: List[Int32] = List[Int32](),
     ):
         self.completed_cleanly = completed_cleanly
         self.cancel_all_retries = cancel_all_retries
@@ -159,6 +166,8 @@ struct ShutdownReport(Copyable, Equatable, Movable):
         self.reclaimed_chunks = reclaimed_chunks
         self.closed_fds = closed_fds
         self.pools_freed = pools_freed
+        self.stuck_tokens = stuck_tokens^
+        self.stuck_fds = stuck_fds^
 
     def __eq__(self, other: Self) -> Bool:
         return (
@@ -171,10 +180,12 @@ struct ShutdownReport(Copyable, Equatable, Movable):
             and self.reclaimed_chunks == other.reclaimed_chunks
             and self.closed_fds == other.closed_fds
             and self.pools_freed == other.pools_freed
+            and self.stuck_tokens == other.stuck_tokens
+            and self.stuck_fds == other.stuck_fds
         )
 
 
-struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
+struct Shard[B: Backend & Movable & Deinitable](Movable):
     """Single-threaded event-loop shard owning a `Backend`, buffer pools,
     `TimerQueue`, and ready task queue.
     """
@@ -274,6 +285,55 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
         self._inbox = List[CrossShardMsg](capacity=16)
         self._has_msg_handler = False
         self._msg_handler = _noop_shard_msg_handler
+
+    @staticmethod
+    def sim(
+        num_buffers: Int = 16,
+        buffer_size: Int = 4096,
+        op_capacity: Int = 64,
+        seed: UInt64 = 0x1234_5678_9ABC_DEF0,
+    ) raises -> Shard[SimBackend]:
+        """Create a `Shard[SimBackend]` with deterministic simulator defaults."""
+        return Shard[SimBackend](
+            num_buffers=num_buffers,
+            buffer_size=buffer_size,
+            op_capacity=op_capacity,
+            seed=seed,
+        )
+
+    @staticmethod
+    def uring(
+        sq_entries: UInt32 = 256,
+        cq_entries: UInt32 = 0,
+        flags: UInt32 = 0,
+        op_capacity: Int = 256,
+        num_leases: Int = 64,
+        lease_size: Int = 4096,
+        num_recv_chunks: Int = 256,
+        recv_chunk_size: Int = 4096,
+        recv_bgid: UInt16 = 0,
+        iowq_max_bounded: Int = -1,
+        iowq_max_unbounded: Int = -1,
+    ) raises -> Shard[UringBackend]:
+        """Create a `Shard[UringBackend]` backed by a real Linux io_uring instance."""
+        var backend = UringBackend(
+            sq_entries=sq_entries,
+            cq_entries=cq_entries,
+            flags=flags,
+            op_capacity=op_capacity,
+            num_leases=num_leases,
+            lease_size=lease_size,
+            num_recv_chunks=num_recv_chunks,
+            recv_chunk_size=recv_chunk_size,
+            recv_bgid=recv_bgid,
+            iowq_max_bounded=iowq_max_bounded,
+            iowq_max_unbounded=iowq_max_unbounded,
+        )
+        return Shard[UringBackend](
+            backend^,
+            num_buffers=num_leases,
+            buffer_size=lease_size,
+        )
 
     # --- Lease & RecvChunk ownership ---
 
@@ -551,7 +611,7 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
         self._inbox = List[CrossShardMsg](capacity=16)
         return out^
 
-    def send_msg_fd(
+    def _send_msg_fd_unchecked(
         mut self,
         target_ring_fd: Int32,
         payload_len: UInt32,
@@ -571,6 +631,23 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
             self.register_op_task(tok, task_id)
         return tok
 
+    def send_msg_fd(
+        mut self,
+        target_ring_fd: Int32,
+        payload_len: UInt32,
+        tag: UInt32,
+        gen_or_src_shard: Optional[UInt32] = None,
+        task_id: UInt64 = 0,
+    ) raises -> OpToken:
+        if tag >= SYSTEM_MSG_TAG_MIN:
+            raise Error(
+                "Shard.send_msg_fd: tag in reserved system range"
+                " 0xFFFF_FFF0..0xFFFF_FFFF"
+            )
+        return self._send_msg_fd_unchecked(
+            target_ring_fd, payload_len, tag, gen_or_src_shard, task_id
+        )
+
     def send_msg(
         mut self,
         target_shard_id: Int,
@@ -579,12 +656,40 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
         gen_or_src_shard: Optional[UInt32] = None,
         task_id: UInt64 = 0,
     ) raises -> OpToken:
+        if tag >= SYSTEM_MSG_TAG_MIN:
+            raise Error(
+                "Shard.send_msg: tag in reserved system range"
+                " 0xFFFF_FFF0..0xFFFF_FFFF"
+            )
         if not self._ring_dir:
             raise Error("Shard.send_msg: ring directory not attached")
         var target_fd = self._ring_dir.unsafe_value()[].ring_fd(
             target_shard_id
         )
-        return self.send_msg_fd(
+        return self._send_msg_fd_unchecked(
+            target_fd, payload_len, tag, gen_or_src_shard, task_id
+        )
+
+    def _send_system_msg(
+        mut self,
+        target_shard_id: Int,
+        payload_len: UInt32,
+        tag: UInt32,
+        gen_or_src_shard: Optional[UInt32] = None,
+        task_id: UInt64 = 0,
+    ) raises -> OpToken:
+        """Internal system message helper for `MultiShardCoordinator`."""
+        if tag < SYSTEM_MSG_TAG_MIN:
+            raise Error(
+                "Shard._send_system_msg: tag must be in reserved system range"
+                " 0xFFFF_FFF0..0xFFFF_FFFF"
+            )
+        if not self._ring_dir:
+            raise Error("Shard._send_system_msg: ring directory not attached")
+        var target_fd = self._ring_dir.unsafe_value()[].ring_fd(
+            target_shard_id
+        )
+        return self._send_msg_fd_unchecked(
             target_fd, payload_len, tag, gen_or_src_shard, task_id
         )
 
@@ -886,6 +991,8 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
             )
 
         # Step 5: Deadline exceeded - skip unmap/free, exit cleanly.
+        var stuck_tokens = self.backend.in_flight_tokens()
+        var stuck_fds = self.backend.open_fds()
         return ShutdownReport(
             completed_cleanly=False,
             cancel_all_retries=cancel_retries,
@@ -896,6 +1003,8 @@ struct Shard[B: Backend & Movable & Deinitable = SimBackend](Movable):
             reclaimed_chunks=0,
             closed_fds=0,
             pools_freed=False,
+            stuck_tokens=stuck_tokens^,
+            stuck_fds=stuck_fds^,
         )
 
     def close(deinit self):

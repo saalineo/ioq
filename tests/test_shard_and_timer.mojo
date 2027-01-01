@@ -81,7 +81,7 @@ def test_timer_queue_min_heap_and_cancel() raises:
 
 
 def test_shard_task_budget_and_zero_timeout() raises:
-    var shard = Shard(num_buffers=8, buffer_size=64, op_capacity=64, seed=11)
+    var shard = Shard[SimBackend].sim(num_buffers=8, buffer_size=64, op_capacity=64, seed=11)
 
     # Queue 70 ready tasks (> TASK_BUDGET=64) and a future timer at 1000 ns.
     for i in range(70):
@@ -120,7 +120,7 @@ def test_shard_task_budget_and_zero_timeout() raises:
 
 
 def test_shard_io_completion_and_timer_ordering() raises:
-    var shard = Shard(num_buffers=8, buffer_size=64, op_capacity=32, seed=42)
+    var shard = Shard[SimBackend].sim(num_buffers=8, buffer_size=64, op_capacity=32, seed=42)
 
     var lease = shard.acquire_lease()
     var span = shard.lease_bytes(lease)

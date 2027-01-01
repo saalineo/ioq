@@ -320,6 +320,101 @@ def test_sim_disk_uncancellable_shutdown_deadline() raises:
     shard^.close()
 
 
+def test_read_write_all_reject_busy_or_dirty_backend() raises:
+    from src.ioq.file import read_all, write_all
+
+    # Busy backend (in_flight_count > 0)
+    var sim1 = SimBackend(
+        capacity=8,
+        num_leases=4,
+        lease_size=64,
+        num_recv_chunks=4,
+        recv_chunk_size=64,
+        max_delay=50,
+    )
+    from src.ioq.types import SyncMode
+    var fd1 = Int32(10)
+    _ = sim1.sync(fd1, SyncMode.FULL)
+    assert_equal(sim1.in_flight_count(), 1)
+
+    var l1 = sim1.acquire_lease()._unsafe_take_element()
+    var out1 = FileIoOutcome(False, False, False, 0, 0, 0, OK)
+    var rejected1 = False
+    try:
+        var ret1 = write_all(sim1, fd1, l1^, UInt32(16), UInt64(0), out1)
+        sim1.release_lease(ret1^)
+    except:
+        rejected1 = True
+    assert_true(rejected1)
+    assert_equal(sim1.in_use_leases(), 0)
+
+    # Buffered unprocessed events (in_flight_count == 0, but buffered events > 0)
+    var sim2 = SimBackend(
+        capacity=8,
+        num_leases=4,
+        lease_size=64,
+        num_recv_chunks=4,
+        recv_chunk_size=64,
+    )
+    sim2.inject_msg(UInt32(8), UInt32(0), UInt32(1))
+    assert_equal(sim2.in_flight_count(), 0)
+    assert_true(sim2.buffered_events_count() > 0)
+
+    var l2 = sim2.acquire_lease()._unsafe_take_element()
+    var out2 = FileIoOutcome(False, False, False, 0, 0, 0, OK)
+    var rejected2 = False
+    try:
+        var ret2 = read_all(sim2, Int32(11), l2^, UInt32(16), UInt64(0), out2)
+        sim2.release_lease(ret2^)
+    except:
+        rejected2 = True
+    assert_true(rejected2)
+    assert_equal(sim2.in_use_leases(), 0)
+
+    # Taken RecvChunk (in_flight_count == 0, buffered_events == 0, chunks_taken == 1)
+    var sim3 = SimBackend(
+        capacity=8,
+        num_leases=4,
+        lease_size=64,
+        num_recv_chunks=4,
+        recv_chunk_size=64,
+        max_delay=1,
+    )
+    var tok_r = sim3.receive_stream(Int32(12))
+    var evs3 = List[Event]()
+    _ = sim3.wait(evs3, UInt64(10), 16)
+    var chunk3 = sim3.take_chunk(evs3[0])
+    _ = sim3.cancel(tok_r)
+    var cancel_evs = List[Event]()
+    _ = sim3.wait(cancel_evs, UInt64(10), 16)
+    var inf3 = sim3.in_flight_count()
+    var buf3 = sim3.buffered_events_count()
+    var tak3 = sim3.chunks_taken()
+
+    var l3 = sim3.acquire_lease()._unsafe_take_element()
+    var out3 = FileIoOutcome(False, False, False, 0, 0, 0, OK)
+    var rejected3 = False
+    try:
+        var ret3 = read_all(sim3, Int32(12), l3^, UInt32(16), UInt64(0), out3)
+        sim3.release_lease(ret3^)
+    except:
+        rejected3 = True
+    var l4 = sim3.acquire_lease()._unsafe_take_element()
+    var rejected4 = False
+    try:
+        var ret4 = write_all(sim3, Int32(12), l4^, UInt32(16), UInt64(0), out3)
+        sim3.release_lease(ret4^)
+    except:
+        rejected4 = True
+    sim3.return_chunk(chunk3^)
+    assert_equal(inf3, 0)
+    assert_equal(buf3, 0)
+    assert_equal(tak3, 1)
+    assert_true(rejected3)
+    assert_true(rejected4)
+    assert_equal(sim3.in_use_leases(), 0)
+
+
 def main() raises:
     test_short_io_mem_unaligned_payload_and_eof()
     print("[PASS] ShortIoMemBackend unaligned short writes/reads + EOF without losing Lease")
@@ -327,3 +422,5 @@ def main() raises:
     print("[PASS] SimBackend FileTransfer 50-seed short-I/O + error Lease conservation")
     test_sim_disk_uncancellable_shutdown_deadline()
     print("[PASS] Shard/SimBackend slow disk ops + short shutdown deadline skips unmap/free")
+    test_read_write_all_reject_busy_or_dirty_backend()
+    print("[PASS] read_all / write_all reject busy or dirty backends and conserve Lease")

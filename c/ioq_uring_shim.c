@@ -883,14 +883,32 @@ int ioq_msg_ring_broadcast(
         submitted_targets++;
     }
 
+    int first_err = 0;
     if (submitted_targets > 0) {
         int sub = io_uring_submit_and_wait(&ring, (unsigned)submitted_targets);
         if (sub < 0) {
             io_uring_queue_exit(&ring);
             return sub;
         }
+        int seen = 0;
+        while (seen < submitted_targets) {
+            struct io_uring_cqe *cqe = NULL;
+            int wrc = io_uring_wait_cqe(&ring, &cqe);
+            if (wrc < 0) {
+                if (wrc == -EINTR) {
+                    continue;
+                }
+                io_uring_queue_exit(&ring);
+                return wrc;
+            }
+            if (cqe->res < 0 && first_err == 0) {
+                first_err = cqe->res;
+            }
+            io_uring_cqe_seen(&ring, cqe);
+            seen++;
+        }
     }
 
     io_uring_queue_exit(&ring);
-    return 0;
+    return first_err;
 }

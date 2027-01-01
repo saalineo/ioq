@@ -1233,6 +1233,21 @@ struct UringBackend(Backend, Movable):
     def in_flight_count(self) -> Int:
         return self._ops.in_flight_count()
 
+    def in_flight_tokens(self) -> List[OpToken]:
+        return self._ops.in_flight_tokens()
+
+    def open_fds(self) -> List[Int32]:
+        var out = List[Int32](capacity=len(self._tracked_fds))
+        for i in range(len(self._tracked_fds)):
+            out.append(self._tracked_fds[i])
+        return out^
+
+    def buffered_events_count(self) -> Int:
+        if not self._initialized or not self._ring:
+            return 0
+        var rptr = self._ring.unsafe_value().unsafe_origin_cast[MutAnyOrigin]()
+        return Int(shim_cq_ready(rptr))
+
     def discard_completed(mut self) -> Int:
         return self._ops.discard_all_completed()
 

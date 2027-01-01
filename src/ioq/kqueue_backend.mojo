@@ -11,7 +11,7 @@ from src.ioq.errors import (
 )
 from src.ioq.lease_pool import LeasePool
 from src.ioq.op_table import F_MORE, OpSlot, OpState, OpTable
-from src.ioq.recv_pool import RecvRingTracker
+from src.ioq.recv_pool import RecvBufState, RecvRingTracker
 from src.ioq.token import TokenCodec
 from src.ioq.types import (
     Backend,
@@ -967,6 +967,24 @@ struct KqueueBackend(Backend, Movable):
 
     def in_flight_count(self) -> Int:
         return self._ops.in_flight_count()
+
+    def in_flight_tokens(self) -> List[OpToken]:
+        return self._ops.in_flight_tokens()
+
+    def open_fds(self) -> List[Int32]:
+        var out = List[Int32](capacity=len(self._tracked_fds))
+        for i in range(len(self._tracked_fds)):
+            out.append(self._tracked_fds[i])
+        return out^
+
+    def chunks_pending(self) -> Int:
+        return self._tracker.count_in_state(RecvBufState.Pending)
+
+    def chunks_taken(self) -> Int:
+        return self._tracker.count_in_state(RecvBufState.Taken)
+
+    def buffered_events_count(self) -> Int:
+        return len(self._local_completions)
 
     def discard_completed(mut self) -> Int:
         return self._ops.discard_all_completed()

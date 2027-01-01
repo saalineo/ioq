@@ -119,6 +119,53 @@ def test_sim_shard_cross_shard_channel() raises:
     print("[PASS] Shard[SimBackend] cross-shard send_msg and inbox handler")
 
 
+def test_reserved_system_msg_tags_rejected() raises:
+    var dir = ShardRingDirectory(2)
+    dir.publish_ring_fd(0, Int32(10))
+    dir.publish_ring_fd(1, Int32(11))
+    dir.freeze()
+
+    var s0 = Shard[SimBackend].sim(num_buffers=4, buffer_size=256, op_capacity=8)
+    s0.set_shard_id(0)
+    s0.set_ring_directory(
+        Pointer(to=dir)
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmAnyOrigin]()
+    )
+
+    # Just below reserved range must succeed
+    var ok_tok = s0.send_msg(1, UInt32(0), UInt32(0xFFFF_FFEF))
+    assert_true(ok_tok.raw != 0)
+
+    # Reserved range 0xFFFF_FFF0..0xFFFF_FFFF must be rejected for user send_msg / send_msg_fd
+    var reserved_tags = [
+        UInt32(0xFFFF_FFF0),
+        UInt32(0xFFFF_FFFE),
+        UInt32(0xFFFF_FFFF),
+    ]
+    for i in range(len(reserved_tags)):
+        var tag = reserved_tags[i]
+        var rejected_msg = False
+        try:
+            _ = s0.send_msg(1, UInt32(0), tag)
+        except:
+            rejected_msg = True
+        assert_true(rejected_msg)
+
+        var rejected_fd = False
+        try:
+            _ = s0.send_msg_fd(Int32(11), UInt32(0), tag)
+        except:
+            rejected_fd = True
+        assert_true(rejected_fd)
+
+    _ = s0.tick()
+    var report = s0.shutdown()
+    assert_true(report.completed_cleanly)
+    s0^.close()
+    print("[PASS] Shard.send_msg / send_msg_fd reject reserved system tags")
+
+
 struct KernelTestCtx(Copyable, Movable):
     var dir_addr: Int
     var barrier_addr: Int
@@ -312,4 +359,5 @@ def main() raises:
     test_shard_ring_directory()
     test_process_cqe_bypasses_op_table()
     test_sim_shard_cross_shard_channel()
+    test_reserved_system_msg_tags_rejected()
     test_real_kernel_msg_ring_defer_taskrun()

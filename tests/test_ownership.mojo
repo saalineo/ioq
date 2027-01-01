@@ -1,5 +1,5 @@
 from std.testing import assert_equal, assert_true
-from src.ioq import OpToken, Lease, RecvChunk, Event, Backend, Shard
+from src.ioq import OpToken, Lease, RecvChunk, Event, Backend, Shard, SimBackend
 
 
 struct MockBackend(Backend, Movable):
@@ -59,7 +59,7 @@ def submit_via_trait[
 
 
 def main() raises:
-    var shard = Shard(num_buffers=4, buffer_size=64)
+    var shard = Shard[SimBackend].sim(num_buffers=4, buffer_size=64)
     assert_equal(shard.available_leases(), 4)
 
     # 1. Lease -> lease_bytes -> return_lease

@@ -1,8 +1,8 @@
-from src.ioq import Shard
+from src.ioq import Shard, SimBackend
 
 
 def check(flag: Bool) raises -> Int:
-    var shard = Shard(num_buffers=2, buffer_size=64)
+    var shard = Shard[SimBackend].sim(num_buffers=2, buffer_size=64)
     var lease = shard.acquire_lease()
     if flag:
         # ERROR: `lease` is abandoned on early return without being consumed.

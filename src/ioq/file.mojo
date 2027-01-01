@@ -276,6 +276,33 @@ def _drive_transfer[
     raise Error("FileTransfer exited without completion")
 
 
+def _check_clean_backend[
+    B: Backend
+](mut backend: B, var lease: Lease, op_name: String) raises -> Lease:
+    if backend.in_flight_count() != 0:
+        backend.release_lease(lease^)
+        raise Error(
+            op_name
+            + ": backend has in-flight operations; use FileTransfer inside"
+            " Shard"
+        )
+    if backend.chunks_pending() != 0 or backend.chunks_taken() != 0:
+        backend.release_lease(lease^)
+        raise Error(
+            op_name
+            + ": backend has Pending/Taken RecvChunks; use FileTransfer inside"
+            " Shard"
+        )
+    if backend.buffered_events_count() != 0:
+        backend.release_lease(lease^)
+        raise Error(
+            op_name
+            + ": backend has buffered unprocessed Events; use FileTransfer"
+            " inside Shard"
+        )
+    return lease^
+
+
 def write_all[
     B: Backend
 ](
@@ -290,8 +317,11 @@ def write_all[
     wait_timeout_ns: UInt64 = UInt64(1_000_000_000),
 ) raises -> Lease:
     """Drive `FileTransfer.start_write` to completion, handling short writes."""
+    var clean_lease = _check_clean_backend(backend, lease^, "write_all")
     var xfer = FileTransfer(fd, seekable=seekable)
-    _ = xfer.start_write(backend, lease^, length, file_offset, buf_offset)
+    _ = xfer.start_write(
+        backend, clean_lease^, length, file_offset, buf_offset
+    )
     return _drive_transfer(backend, xfer, outcome, wait_timeout_ns)
 
 
@@ -309,6 +339,7 @@ def read_all[
     wait_timeout_ns: UInt64 = UInt64(1_000_000_000),
 ) raises -> Lease:
     """Drive `FileTransfer.start_read` to completion or EOF, handling short reads."""
+    var clean_lease = _check_clean_backend(backend, lease^, "read_all")
     var xfer = FileTransfer(fd, seekable=seekable)
-    _ = xfer.start_read(backend, lease^, length, file_offset, buf_offset)
+    _ = xfer.start_read(backend, clean_lease^, length, file_offset, buf_offset)
     return _drive_transfer(backend, xfer, outcome, wait_timeout_ns)

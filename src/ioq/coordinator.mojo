@@ -19,24 +19,25 @@ comptime SHUTDOWN_MSG_TAG: UInt32 = 0xFFFF_FFFE
 
 
 struct MultiShardCoordinator(Movable):
-    """Coordinates per-shard `SO_REUSEPORT` listeners, startup barrier, and
+    """Coordinates per-shard SO_REUSEPORT listeners, startup barrier, and
     cross-shard shutdown broadcast.
 
     Startup:
-      1. Optionally call `bind_listeners(ip, port, backlog)` to bind one
-         `SO_REUSEPORT` + `SO_REUSEADDR` listener fd per shard (resolving
+      1. Optionally call bind_listeners(ip, port, backlog) to bind one
+         SO_REUSEPORT + SO_REUSEADDR listener fd per shard (resolving
          ephemeral port 0 on shard 0 and reusing it across all shards).
-      2. Each shard publishes its `ring_fd` via `publish_ring_fd(shard_id, fd)`
-         and waits on `wait_startup_barrier()`, which freezes `ring_dir`.
+         
+      2. Each shard publishes its ring_fd via publish_ring_fd(shard_id, fd)
+         and waits on wait_startup_barrier(), which freezes ring_dir.
 
     Shutdown:
-      - `broadcast_shutdown()` sets the atomic shutdown flag and broadcasts
-        `IORING_OP_MSG_RING` (`SHUTDOWN_MSG_TAG`) to all published `ring_fd`s so
-        sleeping `DEFER_TASKRUN` shards wake immediately, run their own
-        independent 5-step `Shard.shutdown()`, and join back to main.
-      - `broadcast_shutdown_from_shard(shard)` performs the same broadcast
-        using an existing `Shard[B]` (supporting both `SimBackend` and
-        `UringBackend`).
+      - broadcast_shutdown() sets the atomic shutdown flag and broadcasts
+        IORING_OP_MSG_RING (SHUTDOWN_MSG_TAG) to all published ring_fds so
+        sleeping DEFER_TASKRUN shards wake immediately, run their own
+        independent 5-step Shard.shutdown(), and join back to main.
+      - broadcast_shutdown_from_shard(shard) performs the same broadcast
+        using an existing Shard[B] (supporting both SimBackend and
+        UringBackend).
     """
 
     var num_shards: Int
@@ -70,7 +71,7 @@ struct MultiShardCoordinator(Movable):
         port: UInt16,
         backlog: Int32 = 128,
     ) raises -> Int:
-        """Bind one `SO_REUSEPORT` + `SO_REUSEADDR` listener socket per shard."""
+        """Bind one SO_REUSEPORT + SO_REUSEADDR listener socket per shard."""
         var target_port = port
         var resolved_port: Int32 = Int32(port)
 
@@ -193,7 +194,7 @@ struct MultiShardCoordinator(Movable):
         var self_id = shard.shard_id()
         for i in range(self.num_shards):
             if i != self_id:
-                _ = shard.send_msg(
+                _ = shard._send_system_msg(
                     target_shard_id=i,
                     payload_len=UInt32(0),
                     tag=SHUTDOWN_MSG_TAG,

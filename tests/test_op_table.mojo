@@ -13,6 +13,7 @@ from src.ioq import (
     OpTable,
     OpToken,
     Shard,
+    SimBackend,
     TokenCodec,
 )
 
@@ -148,7 +149,7 @@ def test_request_cancel_transitions_and_guards() raises:
 
 
 def test_send_zc_f_more_and_f_notif() raises:
-    var shard = Shard(num_buffers=2, buffer_size=4096)
+    var shard = Shard[SimBackend].sim(num_buffers=2, buffer_size=4096)
     var table = OpTable(4)
 
     var lease = shard.acquire_lease()
@@ -348,7 +349,7 @@ def test_stale_cqe_no_mutation_and_generation_wraparound() raises:
 
 def test_state_machine_simulator() raises:
     var capacity = 8
-    var shard = Shard(num_buffers=capacity, buffer_size=256)
+    var shard = Shard[SimBackend].sim(num_buffers=capacity, buffer_size=256)
     var table = OpTable(capacity)
 
     # Track active tokens in simulator to assert exact state transitions

@@ -231,6 +231,24 @@ struct SimBackend(Backend, Movable):
     def in_flight_count(self) -> Int:
         return self._ops.in_flight_count()
 
+    def in_flight_tokens(self) -> List[OpToken]:
+        return self._ops.in_flight_tokens()
+
+    def open_fds(self) -> List[Int32]:
+        var out = List[Int32](capacity=len(self._open_fds))
+        for i in range(len(self._open_fds)):
+            out.append(self._open_fds[i])
+        return out^
+
+    def chunks_pending(self) -> Int:
+        return self._recv.count_in_state(RecvBufState.Pending)
+
+    def chunks_taken(self) -> Int:
+        return self._recv.count_in_state(RecvBufState.Taken)
+
+    def buffered_events_count(self) -> Int:
+        return self.pending_completions()
+
     def completed_count(self) -> Int:
         return self._ops.completed_count()
 

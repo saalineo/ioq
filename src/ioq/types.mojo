@@ -395,8 +395,28 @@ trait Backend:
         """Return number of operations currently in flight."""
         return 0
 
+    def in_flight_tokens(self) -> List[OpToken]:
+        """Return tokens of operations currently in flight."""
+        return List[OpToken]()
+
+    def open_fds(self) -> List[Int32]:
+        """Return open/tracked file descriptors not yet closed."""
+        return List[Int32]()
+
+    def chunks_pending(self) -> Int:
+        """Return number of receive chunks currently in Pending state."""
+        return 0
+
+    def chunks_taken(self) -> Int:
+        """Return number of receive chunks currently in Taken state."""
+        return 0
+
+    def buffered_events_count(self) -> Int:
+        """Return number of unprocessed completion events buffered in the backend."""
+        return 0
+
     def discard_completed(mut self) -> Int:
-        """Discard any `Completed` operation slots and return the count."""
+        """Discard any Completed operation slots and return the count."""
         return 0
 
     def reclaim_all_chunks(mut self) -> Int:

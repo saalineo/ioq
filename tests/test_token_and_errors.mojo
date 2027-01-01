@@ -19,6 +19,7 @@ from src.ioq import (
     OpToken,
     Event,
     Shard,
+    SimBackend,
 )
 
 
@@ -181,7 +182,7 @@ def test_generation_wraparound_and_bit_boundary_isolation() raises:
     assert_equal(TokenCodec.decode_index(wrapped), UInt32(0xFFFF_FFFF))
 
     # Verify Shard enforces next_generation wraparound at 0x00FF_FFFF -> 0
-    var shard = Shard(num_buffers=1, buffer_size=64)
+    var shard = Shard[SimBackend].sim(num_buffers=1, buffer_size=64)
     shard._leases._generations[0] = UInt32(0x00FF_FFFF)
     var lease = shard.acquire_lease()
     var g1 = lease.generation

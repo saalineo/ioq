@@ -144,6 +144,21 @@ struct OpTable(Movable):
                 count += 1
         return count
 
+    def in_flight_tokens(self) -> List[OpToken]:
+        """Return tokens for all slots currently in InFlight or Cancelling state."""
+        var out = List[OpToken]()
+        for i in range(self._capacity):
+            var st = self._slots[i].state
+            if st == OpState.InFlight or st == OpState.Cancelling:
+                out.append(
+                    TokenCodec.encode_token(
+                        TokenCodec.OP,
+                        self._slots[i].generation,
+                        UInt32(i),
+                    )
+                )
+        return out^
+
     def completed_count(self) -> Int:
         """Return count of slots currently in Completed state."""
         var count = 0

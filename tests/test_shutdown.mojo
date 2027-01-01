@@ -16,7 +16,7 @@ def _on_op_event(event: Event):
 
 
 def test_shutdown_rejects_new_submissions() raises:
-    var shard = Shard(num_buffers=4, buffer_size=64, op_capacity=16, seed=101)
+    var shard = Shard[SimBackend].sim(num_buffers=4, buffer_size=64, op_capacity=16, seed=101)
 
     var report = shard.shutdown(timeout_ns=UInt64(100))
     assert_true(report.completed_cleanly)
@@ -35,7 +35,7 @@ def test_shutdown_rejects_new_submissions() raises:
 
     # Attempting to submit_send or submit_read while shutting_down must raise
     # (and consume the linear Lease cleanly).
-    var shard_send = Shard(num_buffers=4, buffer_size=64, op_capacity=16, seed=101)
+    var shard_send = Shard[SimBackend].sim(num_buffers=4, buffer_size=64, op_capacity=16, seed=101)
     var lease = shard_send.acquire_lease()
     shard_send.shutting_down = True
     var send_rejected = False
@@ -45,7 +45,7 @@ def test_shutdown_rejects_new_submissions() raises:
         send_rejected = True
     assert_true(send_rejected)
 
-    var shard2 = Shard(num_buffers=4, buffer_size=64, op_capacity=16, seed=102)
+    var shard2 = Shard[SimBackend].sim(num_buffers=4, buffer_size=64, op_capacity=16, seed=102)
     var lease2 = shard2.acquire_lease()
     shard2.shutting_down = True
     var read_rejected = False
@@ -142,6 +142,8 @@ def test_shutdown_sq_full_retries_and_clean_cleanup() raises:
     assert_true(report.pools_freed)
     assert_true(shard.pools_freed())
     assert_true(shard.backend.pools_freed())
+    assert_equal(len(report.stuck_tokens), 0)
+    assert_equal(len(report.stuck_fds), 0)
 
     shard^.close()
 
@@ -172,9 +174,9 @@ def test_shutdown_deadline_exceeded_skips_free() raises:
 
     # Submit a slow read (delay >= 1, up to 500) and a slow send; with timeout_ns=0,
     # deadline == start_ns so the wait loop exits immediately with ops still in flight.
-    _ = shard.submit_read(Int32(77), lease^, UInt32(16), UInt64(0))
+    var tok_read = shard.submit_read(Int32(77), lease^, UInt32(16), UInt64(0))
     var l2 = shard.acquire_lease()
-    _ = shard.submit_send(Int32(77), l2^, UInt32(16))
+    var tok_send = shard.submit_send(Int32(77), l2^, UInt32(16))
 
     assert_equal(shard.backend.in_flight_count(), 2)
     assert_equal(shard._leases.in_use_count(), 2)
@@ -183,6 +185,13 @@ def test_shutdown_deadline_exceeded_skips_free() raises:
 
     assert_false(report.completed_cleanly)
     assert_true(report.remaining_in_flight > 0)
+    assert_equal(len(report.stuck_tokens), 2)
+    assert_true(
+        (report.stuck_tokens[0] == tok_read and report.stuck_tokens[1] == tok_send)
+        or (report.stuck_tokens[0] == tok_send and report.stuck_tokens[1] == tok_read)
+    )
+    assert_equal(len(report.stuck_fds), 1)
+    assert_equal(report.stuck_fds[0], Int32(77))
     assert_equal(report.discarded_completed, 0)
     assert_equal(report.reclaimed_chunks, 0)
     assert_equal(report.closed_fds, 0)
