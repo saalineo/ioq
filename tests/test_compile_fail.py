@@ -33,7 +33,7 @@ class Case:
 
 
 PREAMBLE = """\
-from ioq.ring import BufferHandle, Lease, RecvChunk
+from bench.m0_proto.ring import BufferHandle, Lease, RecvChunk
 """
 
 

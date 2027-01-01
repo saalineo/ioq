@@ -31,7 +31,7 @@ from src.sys.liburing import (
     shim_close_fd,
     shim_unlink_path,
 )
-from ioq.ring import Uring, BufferHandle, Lease, RecvChunk
+from bench.m0_proto.ring import Uring, BufferHandle, Lease, RecvChunk
 
 
 def test_smoke_direct_liburing_ffi() raises:

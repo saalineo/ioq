@@ -1,4 +1,4 @@
-from ioq.uring_ffi import (
+from bench.m0_proto.uring_ffi import (
     IoUringSqe,
     IoUringCqe,
     IoSqringOffsets,
@@ -24,4 +24,4 @@ from ioq.uring_ffi import (
     uring_cqe_seen,
     uring_cq_advance,
 )
-from ioq.ring import Uring, BufferHandle, Lease, RecvChunk
+from bench.m0_proto.ring import Uring, BufferHandle, Lease, RecvChunk

@@ -1,7 +1,7 @@
 from std.benchmark import keep
 from std.memory import Pointer, OpaquePointer
 from std.time import perf_counter_ns
-from ioq.uring_ffi import (
+from bench.m0_proto.uring_ffi import (
     IoUringCqe,
     uring_get_sqe,
     uring_prep_nop,
@@ -18,7 +18,7 @@ from ioq.uring_ffi import (
     shim_close_fd,
     shim_unlink_path,
 )
-from ioq.ring import Uring, BufferHandle
+from bench.m0_proto.ring import Uring, BufferHandle
 
 
 def sort_5(mut arr: Array[Float64, 5]):

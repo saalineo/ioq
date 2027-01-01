@@ -1,6 +1,6 @@
 from std.memory import Pointer, OpaquePointer
 from std.ffi import c_size_t
-from ioq.uring_ffi import (
+from bench.m0_proto.uring_ffi import (
     IoUringCqe,
     Iovec,
     verify_uring_abi,
